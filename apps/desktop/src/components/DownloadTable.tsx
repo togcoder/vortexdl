@@ -95,7 +95,8 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
               >
                 <td>
                   <div className="file-cell">
-                    <div className="file-name" title={t.filename}>
+                    <div className="file-name" title={t.source_meta?.title ?? t.filename}>
+                      {t.kind === "video" && <span className="video-source-badge">YT-DLP</span>}
                       {t.filename}
                     </div>
                     <div className="file-sub" title={t.url}>

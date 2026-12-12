@@ -7,9 +7,9 @@ use tauri_plugin_opener::OpenerExt;
 use tokio_util::sync::CancellationToken;
 use vortex_core::{HttpClientConfig, ResiliencePolicy};
 use vortex_service::{
-    expand_batch_urls, spawn_network_monitor, start_bridge, AddDownloadInput, AppSettings,
-    BridgeStatus, CapturedMediaItem, DownloadManager, InspectResult, ManagerEvent,
-    RefreshUrlInput, TaskRecord,
+    expand_batch_urls, spawn_network_monitor, start_bridge, AddDownloadInput,
+    AddVideoDownloadInput, AppSettings, BridgeStatus, CapturedMediaItem, DownloadManager,
+    InspectResult, ManagerEvent, RefreshUrlInput, TaskRecord, VideoInfo, VideoToolStatus,
 };
 
 struct DesktopState {
@@ -75,6 +75,50 @@ async fn add_download(
     state
         .manager
         .add_download(input)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn inspect_video(
+    state: State<'_, DesktopState>,
+    url: String,
+    headers: Option<HashMap<String, String>>,
+) -> Result<VideoInfo, String> {
+    state
+        .manager
+        .inspect_video_url(&url, &headers.unwrap_or_default())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn add_video_download(
+    state: State<'_, DesktopState>,
+    input: AddVideoDownloadInput,
+) -> Result<TaskRecord, String> {
+    state
+        .manager
+        .add_video_download(input)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_video_tool_status(state: State<'_, DesktopState>) -> VideoToolStatus {
+    state.manager.get_video_tool_status()
+}
+
+#[tauri::command]
+async fn download_video_tools(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<VideoToolStatus, String> {
+    state
+        .manager
+        .download_video_tools(|progress| {
+            let _ = app.emit("vortex://video-tools-progress", progress);
+        })
         .await
         .map_err(|e| e.to_string())
 }
@@ -204,7 +248,11 @@ fn focus_main_window(app: &AppHandle) {
     }
 }
 
-fn setup_tray(app: &AppHandle, manager: Arc<DownloadManager>, shutdown: CancellationToken) -> tauri::Result<()> {
+fn setup_tray(
+    app: &AppHandle,
+    manager: Arc<DownloadManager>,
+    shutdown: CancellationToken,
+) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "show", "Mở VortexDL", true, None::<&str>)?;
     let resume_item = MenuItem::with_id(app, "resume_all", "Tiếp tục tất cả", true, None::<&str>)?;
     let pause_item = MenuItem::with_id(app, "pause_all", "Tạm dừng tất cả", true, None::<&str>)?;
@@ -257,7 +305,13 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            let data_dir = app.path().app_data_dir()?;
+            // `VORTEXDL_APP_DATA_DIR` lets scripts/smoke.ps1 run a disposable instance
+            // (its own tasks DB + video tools) without touching the real user profile.
+            let data_dir = match std::env::var_os("VORTEXDL_APP_DATA_DIR") {
+                Some(custom) if !custom.is_empty() => std::path::PathBuf::from(custom),
+                _ => app.path().app_data_dir()?,
+            };
+            std::fs::create_dir_all(&data_dir)?;
             let db_path = data_dir.join("vortexdl.db");
             let manager = DownloadManager::open(
                 &db_path,
@@ -324,6 +378,10 @@ pub fn run() {
             get_bridge_status,
             inspect_url,
             add_download,
+            inspect_video,
+            add_video_download,
+            get_video_tool_status,
+            download_video_tools,
             expand_batch_preview,
             add_batch_downloads,
             pause_task,

@@ -1,9 +1,11 @@
 use crate::batch::expand_batch_urls;
 use crate::db::{DbError, TaskStore};
 use crate::models::{
-    AddDownloadInput, AppSettings, BridgeStatus, CapturedMediaBatch, CapturedMediaItem,
-    InspectResult, ManagerEvent, RefreshUrlInput, TaskRecord,
+    AddDownloadInput, AddVideoDownloadInput, AppSettings, BridgeStatus, CapturedMediaBatch,
+    CapturedMediaItem, InspectResult, ManagerEvent, RefreshUrlInput, TaskKind, TaskRecord,
+    VideoSourceMeta,
 };
+use crate::video::{self, VideoInfo, VideoOutcome, VideoToolStatus, VideoToolsProgress};
 use chrono::Utc;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use std::collections::HashMap;
@@ -20,6 +22,8 @@ use vortex_core::{
 
 #[derive(Debug, Error)]
 pub enum ServiceError {
+    #[error("{0}")]
+    Video(#[from] video::VideoError),
     #[error("database error: {0}")]
     Db(#[from] DbError),
     #[error("engine error: {0}")]
@@ -47,6 +51,9 @@ impl Drop for RunningSlotGuard {
 /// Central download orchestrator backing both the Tauri Desktop UI and Local HTTP/WS Bridge.
 pub struct DownloadManager {
     store: Arc<TaskStore>,
+    tools_dir: PathBuf,
+    video_tool_install: tokio::sync::Mutex<()>,
+    pending_video_deletes: Mutex<HashMap<String, TaskRecord>>,
     engine_cfg: HttpClientConfig,
     policy: ResiliencePolicy,
     global_limiter: Arc<SpeedLimiter>,
@@ -70,7 +77,11 @@ impl DownloadManager {
         policy: ResiliencePolicy,
     ) -> Result<Arc<Self>, ServiceError> {
         let store = Arc::new(TaskStore::open(db_path)?);
-        Self::from_store(store, engine_cfg, policy)
+        let tools_dir = db_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("tools");
+        Self::from_store(store, tools_dir, engine_cfg, policy)
     }
 
     pub fn open_in_memory(
@@ -78,11 +89,13 @@ impl DownloadManager {
         policy: ResiliencePolicy,
     ) -> Result<Arc<Self>, ServiceError> {
         let store = Arc::new(TaskStore::open_in_memory()?);
-        Self::from_store(store, engine_cfg, policy)
+        let tools_dir = std::env::temp_dir().join(format!("vortex-tools-{}", uuid::Uuid::new_v4()));
+        Self::from_store(store, tools_dir, engine_cfg, policy)
     }
 
     fn from_store(
         store: Arc<TaskStore>,
+        tools_dir: PathBuf,
         engine_cfg: HttpClientConfig,
         policy: ResiliencePolicy,
     ) -> Result<Arc<Self>, ServiceError> {
@@ -103,6 +116,9 @@ impl DownloadManager {
 
         Ok(Arc::new(Self {
             store,
+            tools_dir,
+            video_tool_install: tokio::sync::Mutex::new(()),
+            pending_video_deletes: Mutex::new(HashMap::new()),
             engine_cfg,
             policy,
             global_limiter,
@@ -169,7 +185,11 @@ impl DownloadManager {
     }
 
     pub async fn resume_interrupted_on_startup(self: &Arc<Self>) {
-        let auto = self.settings.read().expect("settings lock").auto_resume_on_startup;
+        let auto = self
+            .settings
+            .read()
+            .expect("settings lock")
+            .auto_resume_on_startup;
         if !auto {
             return;
         }
@@ -332,6 +352,8 @@ impl DownloadManager {
         };
 
         let task = TaskRecord {
+            kind: TaskKind::Http,
+            source_meta: None,
             id: uuid::Uuid::new_v4().to_string(),
             url: trimmed_url.to_string(),
             final_url: trimmed_url.to_string(),
@@ -376,6 +398,164 @@ impl DownloadManager {
             self.start_or_resume(&task.id).await?;
         }
 
+        Ok(task)
+    }
+
+    pub fn get_video_tool_status(&self) -> VideoToolStatus {
+        video::resolve_video_tools(&self.get_settings(), &self.tools_dir).into()
+    }
+
+    pub async fn download_video_tools<F>(
+        &self,
+        on_progress: F,
+    ) -> Result<VideoToolStatus, ServiceError>
+    where
+        F: Fn(VideoToolsProgress) + Send + Sync,
+    {
+        let _install_guard = self.video_tool_install.lock().await;
+        let tools = video::resolve_video_tools(&self.get_settings(), &self.tools_dir);
+        if tools.ytdlp.is_none() {
+            video::download_ytdlp(&self.tools_dir, |downloaded, total| {
+                on_progress(VideoToolsProgress {
+                    downloaded,
+                    total,
+                    stage: "yt-dlp".into(),
+                });
+            })
+            .await?;
+        }
+        if tools.ffmpeg.is_none() {
+            on_progress(VideoToolsProgress {
+                downloaded: 0,
+                total: 0,
+                stage: "ffmpeg".into(),
+            });
+            video::ensure_ffmpeg_with_progress(&self.tools_dir, |downloaded, total| {
+                on_progress(VideoToolsProgress {
+                    downloaded,
+                    total,
+                    stage: "ffmpeg".into(),
+                });
+            })
+            .await?;
+        }
+        on_progress(VideoToolsProgress {
+            downloaded: 0,
+            total: 0,
+            stage: "completed".into(),
+        });
+        Ok(self.get_video_tool_status())
+    }
+
+    pub async fn inspect_video_url(
+        &self,
+        url: &str,
+        headers: &HashMap<String, String>,
+    ) -> Result<VideoInfo, ServiceError> {
+        let tools = video::resolve_video_tools(&self.get_settings(), &self.tools_dir);
+        Ok(video::inspect_video(&tools, url.trim(), headers).await?)
+    }
+
+    pub async fn add_video_download(
+        self: &Arc<Self>,
+        input: AddVideoDownloadInput,
+    ) -> Result<TaskRecord, ServiceError> {
+        let url = input.url.trim();
+        video::validate_video_input(url, &input.headers)
+            .map_err(|e| ServiceError::InvalidInput(e.to_string()))?;
+        let settings = self.get_settings();
+        let format_id = input
+            .format_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&settings.video_format)
+            .to_owned();
+        let mut meta = if let Some(meta) = input.source_meta {
+            meta
+        } else if self.get_video_tool_status().ytdlp_path.is_some() {
+            let info = self.inspect_video_url(url, &input.headers).await?;
+            VideoSourceMeta {
+                title: info.title,
+                thumbnail: info.thumbnail,
+                duration_secs: info.duration_secs,
+                format_id: format_id.clone(),
+                webpage_url: info.webpage_url,
+                output_template: None,
+            }
+        } else {
+            VideoSourceMeta {
+                title: "Video".into(),
+                thumbnail: None,
+                duration_secs: None,
+                format_id: format_id.clone(),
+                webpage_url: url.into(),
+                output_template: None,
+            }
+        };
+        meta.format_id = format_id;
+        let id = uuid::Uuid::new_v4().to_string();
+        let title: String = sanitize_filename(&meta.title).chars().take(120).collect();
+        let filename = format!("{title} [{}].mp4", &id[..8]);
+        let destination = input
+            .dest_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.build_unique_dest(&filename, Category::Video));
+        let stem = destination
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("video");
+        // Escape literal percent signs so yt-dlp interprets only our extension placeholder.
+        let template = destination.with_file_name(format!("{}.%(ext)s", stem.replace('%', "%%")));
+        meta.output_template = Some(template.to_string_lossy().into_owned());
+        let now = Utc::now();
+        let task = TaskRecord {
+            id,
+            kind: TaskKind::Video,
+            source_meta: Some(meta),
+            url: url.into(),
+            final_url: url.into(),
+            filename: destination
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            dest_path: destination.to_string_lossy().into_owned(),
+            category: Category::Video,
+            protocol: vortex_core::ProtocolKind::MediaPage,
+            state: if input.auto_start {
+                DownloadState::Queued
+            } else {
+                DownloadState::Paused
+            },
+            total_bytes: 0,
+            downloaded_bytes: 0,
+            speed_bps: 0,
+            active_connections: 0,
+            target_connections: 1,
+            resumable: true,
+            etag: None,
+            last_modified: None,
+            headers: input.headers,
+            mirrors: Vec::new(),
+            connections: 1,
+            verify_sha256: input.verify_sha256,
+            sha256: None,
+            error_message: None,
+            segments: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        self.store.upsert_task(&task)?;
+        self.live_tasks
+            .write()
+            .expect("live_tasks lock")
+            .insert(task.id.clone(), task.clone());
+        self.emit_event(ManagerEvent::TaskAdded { task: task.clone() });
+        if input.auto_start {
+            self.start_or_resume(&task.id).await?;
+        }
         Ok(task)
     }
 
@@ -478,12 +658,24 @@ impl DownloadManager {
         };
 
         let Some(task) = self.get_task(&task_id) else {
-            self.active_cancels.lock().expect("cancels lock").remove(&task_id);
+            self.cleanup_removed_video(&task_id);
+            self.active_cancels
+                .lock()
+                .expect("cancels lock")
+                .remove(&task_id);
             return;
         };
 
+        if task.kind == TaskKind::Video {
+            self.run_video_task_worker(task_id, task, cancel).await;
+            return;
+        }
+
         let Ok(engine) = HttpEngine::new(self.engine_cfg.clone(), self.policy.clone()) else {
-            self.active_cancels.lock().expect("cancels lock").remove(&task_id);
+            self.active_cancels
+                .lock()
+                .expect("cancels lock")
+                .remove(&task_id);
             self.mutate_task(&task_id, true, |t| {
                 t.state = DownloadState::Failed {
                     reason: "Failed to construct HTTP engine".into(),
@@ -568,7 +760,10 @@ impl DownloadManager {
             .await;
 
         let _ = obs_handle.await;
-        self.active_cancels.lock().expect("cancels lock").remove(&task_id);
+        self.active_cancels
+            .lock()
+            .expect("cancels lock")
+            .remove(&task_id);
 
         match result {
             Ok(DownloadOutcome::Completed {
@@ -634,8 +829,161 @@ impl DownloadManager {
         }
     }
 
+    async fn run_video_task_worker(
+        self: &Arc<Self>,
+        task_id: String,
+        task: TaskRecord,
+        cancel: CancellationToken,
+    ) {
+        let tools = video::resolve_video_tools(&self.get_settings(), &self.tools_dir);
+        self.mutate_task(&task_id, true, |t| {
+            t.state = DownloadState::Downloading;
+            t.active_connections = 1;
+            t.target_connections = 1;
+            t.resumable = true;
+            t.segments.clear();
+        });
+        let meta = task.source_meta.as_ref();
+        let format = meta
+            .map(|m| m.format_id.as_str())
+            .unwrap_or(video::BEST_VIDEO_FORMAT);
+        let template = meta
+            .and_then(|m| m.output_template.as_deref())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(&task.dest_path).with_extension("%(ext)s"));
+        let mut args = Vec::new();
+        let limit = self.get_settings().global_speed_limit_kbps;
+        if limit > 0 {
+            args.extend(["--limit-rate".into(), format!("{}K", limit)]);
+        }
+        let outcome = video::run_video_download(
+            &tools,
+            &task.url,
+            &task.headers,
+            format,
+            &template,
+            &args,
+            cancel,
+            |progress| {
+                let snapshot = vortex_core::ProgressSnapshot {
+                    downloaded_bytes: progress.downloaded,
+                    total_bytes: progress.total,
+                    speed_bps: progress.speed,
+                    active_connections: 1,
+                    target_connections: 1,
+                    resumable: true,
+                    segments: Vec::new(),
+                };
+                self.mutate_task(&task_id, false, |t| {
+                    t.downloaded_bytes = snapshot.downloaded_bytes;
+                    t.total_bytes = snapshot.total_bytes;
+                    t.speed_bps = snapshot.speed_bps;
+                });
+                self.emit_event(ManagerEvent::TaskProgress {
+                    id: task_id.clone(),
+                    snapshot,
+                });
+            },
+        )
+        .await;
+
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => VideoOutcome::Failed {
+                message: error.to_string(),
+            },
+        };
+        self.active_cancels
+            .lock()
+            .expect("cancels lock")
+            .remove(&task_id);
+        match outcome {
+            VideoOutcome::Completed {
+                final_path,
+                total_bytes,
+            } => {
+                let mut sha256 = None;
+                let mut verify_error = None;
+                if task.verify_sha256 && self.get_task(&task_id).is_some() {
+                    self.mutate_task(&task_id, true, |t| t.state = DownloadState::Verifying);
+                    let path = final_path.clone();
+                    match tokio::task::spawn_blocking(move || vortex_core::compute_sha256(&path))
+                        .await
+                    {
+                        Ok(Ok(hash)) => sha256 = Some(hash),
+                        Ok(Err(error)) => verify_error = Some(error.to_string()),
+                        Err(error) => verify_error = Some(error.to_string()),
+                    }
+                }
+                self.mutate_task(&task_id, true, |t| {
+                    t.dest_path = final_path.to_string_lossy().into_owned();
+                    t.filename = final_path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    t.total_bytes = total_bytes;
+                    t.downloaded_bytes = total_bytes;
+                    t.speed_bps = 0;
+                    t.active_connections = 0;
+                    t.sha256 = sha256;
+                    t.state = match &verify_error {
+                        Some(reason) => DownloadState::Failed {
+                            reason: reason.clone(),
+                        },
+                        None => DownloadState::Completed,
+                    };
+                    t.error_message = verify_error;
+                });
+            }
+            VideoOutcome::Paused { downloaded } => {
+                self.mutate_task(&task_id, true, |t| {
+                    t.state = DownloadState::Paused;
+                    t.downloaded_bytes = t.downloaded_bytes.max(downloaded);
+                    t.speed_bps = 0;
+                    t.active_connections = 0;
+                });
+            }
+            VideoOutcome::Failed { message } => {
+                let status = [401u16, 403, 410]
+                    .into_iter()
+                    .find(|status| message.contains(&status.to_string()));
+                self.mutate_task(&task_id, true, |t| {
+                    t.state = match status {
+                        Some(status) => DownloadState::NeedsRefresh {
+                            status,
+                            reason: message.clone(),
+                        },
+                        None => DownloadState::Failed {
+                            reason: message.clone(),
+                        },
+                    };
+                    t.error_message = Some(message);
+                    t.speed_bps = 0;
+                    t.active_connections = 0;
+                });
+            }
+        }
+        self.cleanup_removed_video(&task_id);
+    }
+
+    fn cleanup_removed_video(&self, id: &str) {
+        if let Some(task) = self
+            .pending_video_deletes
+            .lock()
+            .expect("video deletes lock")
+            .remove(id)
+        {
+            cleanup_video_files(&task);
+        }
+    }
+
     fn finish_cancelled_in_queue(&self, task_id: &str) {
-        self.active_cancels.lock().expect("cancels lock").remove(task_id);
+        self.cleanup_removed_video(task_id);
+        self.active_cancels
+            .lock()
+            .expect("cancels lock")
+            .remove(task_id);
         self.mutate_task(task_id, true, |t| {
             t.state = DownloadState::Paused;
             t.speed_bps = 0;
@@ -670,7 +1018,12 @@ impl DownloadManager {
         let ids: Vec<String> = self
             .list_tasks()
             .into_iter()
-            .filter(|t| matches!(t.state, DownloadState::Paused | DownloadState::Failed { .. }))
+            .filter(|t| {
+                matches!(
+                    t.state,
+                    DownloadState::Paused | DownloadState::Failed { .. }
+                )
+            })
             .map(|t| t.id)
             .collect();
         for id in ids {
@@ -699,6 +1052,9 @@ impl DownloadManager {
             .mutate_task(id, true, |t| {
                 t.url = new_url.clone();
                 t.final_url = new_url.clone();
+                if let Some(meta) = &mut t.source_meta {
+                    meta.webpage_url = new_url.clone();
+                }
                 t.error_message = None;
                 if let Some(new_hdrs) = &input.headers {
                     for (k, v) in new_hdrs {
@@ -712,6 +1068,21 @@ impl DownloadManager {
             .ok_or_else(|| ServiceError::NotFound(id.to_string()))?;
 
         if input.auto_resume && !matches!(updated.state, DownloadState::Completed) {
+            // A cancelled process must finish before a replacement can acquire its task token.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            while self
+                .active_cancels
+                .lock()
+                .expect("cancels lock")
+                .contains_key(id)
+            {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(ServiceError::InvalidInput(
+                        "Tác vụ đang dừng. Hãy bấm Tiếp tục sau vài giây.".into(),
+                    ));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
             self.start_or_resume(id).await?;
         }
 
@@ -719,9 +1090,13 @@ impl DownloadManager {
     }
 
     pub fn remove_task(&self, id: &str, delete_files: bool) -> Result<(), ServiceError> {
-        if let Some(token) = self.active_cancels.lock().expect("cancels lock").remove(id) {
-            token.cancel();
-        }
+        let running =
+            if let Some(token) = self.active_cancels.lock().expect("cancels lock").remove(id) {
+                token.cancel();
+                true
+            } else {
+                false
+            };
         let removed = self
             .live_tasks
             .write()
@@ -730,6 +1105,16 @@ impl DownloadManager {
             .ok_or_else(|| ServiceError::NotFound(id.to_string()))?;
         self.store.delete_task(id)?;
 
+        if delete_files && removed.kind == TaskKind::Video {
+            // Repeat after process exit so Windows does not leave open .part files behind.
+            if running {
+                self.pending_video_deletes
+                    .lock()
+                    .expect("video deletes lock")
+                    .insert(id.to_owned(), removed.clone());
+            }
+            cleanup_video_files(&removed);
+        }
         if delete_files {
             let dest = PathBuf::from(&removed.dest_path);
             let _ = std::fs::remove_file(&dest);
@@ -828,13 +1213,57 @@ impl DownloadManager {
     }
 }
 
+fn cleanup_video_files(task: &TaskRecord) {
+    let dest = PathBuf::from(&task.dest_path);
+    let _ = std::fs::remove_file(&dest);
+    let template = task
+        .source_meta
+        .as_ref()
+        .and_then(|m| m.output_template.as_deref())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dest.with_extension("%(ext)s"));
+    let Some(parent) = template.parent() else {
+        return;
+    };
+    let Some(name) = template.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let prefix = name
+        .split(".%(ext)s")
+        .next()
+        .unwrap_or(name)
+        .replace("%%", "%");
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(suffix) = name.strip_prefix(&format!("{prefix}.")) else {
+                continue;
+            };
+            let intermediate = suffix.starts_with('f')
+                && suffix.chars().nth(1).is_some_and(|c| c.is_ascii_digit());
+            if intermediate
+                || suffix.ends_with(".part")
+                || suffix.ends_with(".ytdl")
+                || suffix.contains(".part-Frag")
+                || ["mp4", "webm", "mkv", "m4a", "mp3", "opus", "ogg", "ts"].contains(&suffix)
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 fn to_header_map(map: &HashMap<String, String>) -> Result<HeaderMap, ServiceError> {
     let mut out = HeaderMap::new();
     for (k, v) in map {
         let name = HeaderName::from_bytes(k.as_bytes())
             .map_err(|e| ServiceError::InvalidInput(format!("invalid header name '{k}': {e}")))?;
-        let val = HeaderValue::from_str(v)
-            .map_err(|e| ServiceError::InvalidInput(format!("invalid header value for '{k}': {e}")))?;
+        let val = HeaderValue::from_str(v).map_err(|e| {
+            ServiceError::InvalidInput(format!("invalid header value for '{k}': {e}"))
+        })?;
         out.insert(name, val);
     }
     Ok(out)

@@ -1,5 +1,6 @@
 import React from "react";
 import {
+  Film,
   Layers,
   Moon,
   Pause,
@@ -18,6 +19,7 @@ interface ToolbarProps {
   onToggleTheme: () => void;
   onOpenAdd: () => void;
   onOpenBatch: () => void;
+  onOpenVideo: () => void;
   onResumeAll: () => void;
   onPauseAll: () => void;
   onClearCompleted: () => void;
@@ -31,6 +33,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onToggleTheme,
   onOpenAdd,
   onOpenBatch,
+  onOpenVideo,
   onResumeAll,
   onPauseAll,
   onClearCompleted,
@@ -41,6 +44,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
       <button className="btn btn-primary" onClick={onOpenAdd} title="Ctrl+N">
         <Plus size={15} /> Thêm URL
       </button>
+      <button className="btn" onClick={onOpenVideo}><Film size={14} /> Tải video</button>
       <button className="btn" onClick={onOpenBatch}>
         <Layers size={14} /> Tải hàng loạt
       </button>

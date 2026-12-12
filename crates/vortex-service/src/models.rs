@@ -4,9 +4,47 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use vortex_core::{Category, DownloadState, ProgressSnapshot, ProtocolKind, SegmentSnapshot};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    #[default]
+    Http,
+    Video,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoSourceMeta {
+    pub title: String,
+    pub thumbnail: Option<String>,
+    pub duration_secs: Option<f64>,
+    pub format_id: String,
+    pub webpage_url: String,
+    /// Stable template shared by retries, resume and partial-file cleanup.
+    #[serde(default)]
+    pub output_template: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddVideoDownloadInput {
+    pub url: String,
+    pub format_id: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default = "default_true")]
+    pub auto_start: bool,
+    pub source_meta: Option<VideoSourceMeta>,
+    pub dest_path: Option<String>,
+    #[serde(default)]
+    pub verify_sha256: bool,
+}
+
 /// Persistent and live view of a managed download task.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRecord {
+    #[serde(default)]
+    pub kind: TaskKind,
+    #[serde(default)]
+    pub source_meta: Option<VideoSourceMeta>,
     pub id: String,
     pub url: String,
     pub final_url: String,
@@ -36,7 +74,14 @@ pub struct TaskRecord {
 
 /// Application settings persisted in SQLite.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
+    #[serde(default)]
+    pub ytdlp_path: String,
+    #[serde(default)]
+    pub ffmpeg_path: String,
+    #[serde(default = "default_video_format")]
+    pub video_format: String,
     pub download_dir: String,
     pub default_connections: usize,
     pub max_concurrent_downloads: usize,
@@ -47,12 +92,19 @@ pub struct AppSettings {
     pub bridge_port: u16,
 }
 
+pub fn default_video_format() -> String {
+    crate::video::BEST_VIDEO_FORMAT.to_owned()
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         let default_dir = dirs::download_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("VortexDL");
         Self {
+            ytdlp_path: String::new(),
+            ffmpeg_path: String::new(),
+            video_format: default_video_format(),
             download_dir: default_dir.to_string_lossy().to_string(),
             default_connections: 8,
             max_concurrent_downloads: 3,
@@ -178,4 +230,48 @@ pub enum ManagerEvent {
     SettingsUpdated {
         settings: AppSettings,
     },
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+
+    #[test]
+    fn old_settings_preserve_user_values_and_fill_video_defaults() {
+        let settings: AppSettings = serde_json::from_value(serde_json::json!({
+            "download_dir":"D:\\My downloads", "default_connections":12,
+            "max_concurrent_downloads":5, "global_speed_limit_kbps":123,
+            "categorize_subfolders":false, "close_to_tray":false,
+            "auto_resume_on_startup":true, "bridge_port":17171
+        }))
+        .unwrap();
+        assert_eq!(settings.download_dir, "D:\\My downloads");
+        assert_eq!(settings.default_connections, 12);
+        assert_eq!(settings.global_speed_limit_kbps, 123);
+        assert!(!settings.categorize_subfolders);
+        assert!(settings.auto_resume_on_startup);
+        assert!(settings.ytdlp_path.is_empty());
+        assert!(settings.ffmpeg_path.is_empty());
+        assert_eq!(settings.video_format, crate::video::BEST_VIDEO_FORMAT);
+        let partial: AppSettings = serde_json::from_str(r#"{"download_dir":"custom"}"#).unwrap();
+        assert_eq!(partial.download_dir, "custom");
+        assert_eq!(partial.max_concurrent_downloads, 3);
+    }
+
+    #[test]
+    fn old_task_json_defaults_to_http_without_metadata() {
+        let old = serde_json::json!({
+            "id":"legacy", "url":"https://example.com/a.zip", "final_url":"https://example.com/a.zip",
+            "dest_path":"D:/a.zip", "filename":"a.zip", "category":"archive", "protocol":"http",
+            "state":{"state":"paused"}, "total_bytes":100, "downloaded_bytes":42, "speed_bps":0,
+            "active_connections":0, "target_connections":8, "resumable":true, "etag":null,
+            "last_modified":null, "headers":{}, "mirrors":[], "connections":8, "verify_sha256":false,
+            "sha256":null, "error_message":null, "segments":[],
+            "created_at":"2026-01-01T00:00:00Z", "updated_at":"2026-01-01T00:00:00Z"
+        });
+        let task: TaskRecord = serde_json::from_value(old).unwrap();
+        assert_eq!(task.kind, TaskKind::Http);
+        assert!(task.source_meta.is_none());
+        assert_eq!(task.downloaded_bytes, 42);
+    }
 }

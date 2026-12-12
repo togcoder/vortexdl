@@ -163,6 +163,8 @@ fn sqlite_wal_persists_tasks_and_recovers_interrupted_on_restart() {
 
         let now = chrono::Utc::now();
         let task = TaskRecord {
+            kind: Default::default(),
+            source_meta: None,
             id: "task-crash-1".into(),
             url: "https://example.com/archive.zip".into(),
             final_url: "https://example.com/archive.zip".into(),

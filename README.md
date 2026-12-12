@@ -97,6 +97,8 @@ powershell -ExecutionPolicy Bypass -File scripts\uninstall.ps1 -PurgeData  # xo�
 Desktop App tự khởi chạy SQLite WAL, OS Network Monitor (đánh thức tức thì khi có mạng lại),
 System Tray, và Local Bridge tại `http://127.0.0.1:17171`.
 
+Để tải video, mở **Cài đặt → Công cụ video → Tải công cụ** (yt-dlp/ffmpeg), hoặc nhập đường dẫn có sẵn. ffmpeg trên PATH được dùng lại. Sau đó bấm **Tải video**, dán link, chờ metadata và chọn định dạng; chọn **Tốt nhất** để tự ghép hình + âm thanh. Tác vụ video có badge YT-DLP, hỗ trợ pause/resume và xuất hiện chung danh sách tải. Hiện hỗ trợ một video/stream mỗi lần; playlist và nội dung DRM chưa hỗ trợ.
+
 ### 2. Cài Extension trình duyệt MV3 (Chrome / Edge / Brave)
 
 1. Mở `chrome://extensions` (hoặc `edge://extensions`) và bật **Developer mode**.

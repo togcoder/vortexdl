@@ -1,7 +1,8 @@
 import React, { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { FolderOpen, X } from "lucide-react";
+import { Download, FolderOpen, RefreshCw, X } from "lucide-react";
 import type { AppSettings } from "../types";
+import { useVideoTools } from "./useVideoTools";
 
 interface SettingsModalProps {
   settings: AppSettings;
@@ -16,6 +17,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const [form, setForm] = useState<AppSettings>(settings);
   const [saving, setSaving] = useState(false);
+  const tools = useVideoTools();
+  const [error, setError] = useState<string | null>(null);
 
   const pickDir = async () => {
     const dir = await open({ directory: true, multiple: false, title: "Chọn thư mục tải mặc định" });
@@ -30,6 +33,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     try {
       await onSave(form);
       onClose();
+    } catch (err) { setError(String(err));
     } finally {
       setSaving(false);
     }
@@ -116,6 +120,47 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               />
             </div>
           </div>
+
+          <section className="video-tools-section" aria-label="Công cụ video">
+            <strong>Công cụ video</strong>
+            <div className="video-hint">Để trống đường dẫn để tự tìm trong dữ liệu ứng dụng và PATH.</div>
+            <div className="field">
+              <label htmlFor="ytdlp-path">Đường dẫn yt-dlp</label>
+              <input id="ytdlp-path" className="input" placeholder="Tự động" value={form.ytdlp_path}
+                onChange={(e) => setForm({ ...form, ytdlp_path: e.target.value })} />
+              <span className="tool-path">{tools.status?.ytdlp_path ?? "Chưa tìm thấy yt-dlp"}</span>
+            </div>
+            <div className="field">
+              <label htmlFor="ffmpeg-path">Đường dẫn ffmpeg</label>
+              <input id="ffmpeg-path" className="input" placeholder="Tự động" value={form.ffmpeg_path}
+                onChange={(e) => setForm({ ...form, ffmpeg_path: e.target.value })} />
+              <span className="tool-path">{tools.status?.ffmpeg_path ?? "Chưa tìm thấy ffmpeg"}</span>
+            </div>
+            <div className="field">
+              <label htmlFor="default-video-format">Định dạng video mặc định</label>
+              <select id="default-video-format" className="select" value={form.video_format}
+                onChange={(e) => setForm({ ...form, video_format: e.target.value })}>
+                <option value="bestvideo*+bestaudio/best">Tốt nhất (ghép audio+video)</option>
+                <option value="bestvideo[height<=1080]+bestaudio/best[height<=1080]">Tối đa 1080p</option>
+                <option value="bestvideo[height<=720]+bestaudio/best[height<=720]">Tối đa 720p</option>
+                <option value="best">Một file có sẵn hình và âm thanh</option>
+                <option value="bestaudio/best">Âm thanh tốt nhất</option>
+              </select>
+            </div>
+            <div className="input-row">
+              <button className="btn" type="button" disabled={tools.busy || saving} onClick={async () => {
+                setError(null); setSaving(true);
+                try { await onSave(form); await tools.refresh(); } catch (err) { setError(String(err)); }
+                finally { setSaving(false); }
+              }}><RefreshCw size={14} /> Lưu và kiểm tra</button>
+              <button className="btn" type="button" disabled={tools.busy} onClick={tools.install}>
+                <Download size={14} /> {tools.busy ? "Đang tải..." : "Tải công cụ"}
+              </button>
+            </div>
+            {tools.status && <span className="video-hint">{tools.status.ready ? "Sẵn sàng tải và ghép video." : "Cần bổ sung công cụ để tải hoặc ghép video."}</span>}
+            {tools.busy && <div className="probe-box" role="status">{tools.progressLabel}</div>}
+            {(error || tools.error) && <div className="probe-box video-error" role="alert">{error ?? tools.error}</div>}
+          </section>
 
           <label className="checkbox-row">
             <input

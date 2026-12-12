@@ -9,6 +9,7 @@ import { RefreshUrlModal } from "./components/RefreshUrlModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar, type CategoryFilter } from "./components/Sidebar";
 import { Toolbar } from "./components/Toolbar";
+import { VideoDownloadModal } from "./components/VideoDownloadModal";
 import type {
   AddDownloadInput,
   AppSettings,
@@ -18,6 +19,9 @@ import type {
 } from "./types";
 
 const DEFAULT_SETTINGS: AppSettings = {
+  ytdlp_path: "",
+  ffmpeg_path: "",
+  video_format: "bestvideo*+bestaudio/best",
   download_dir: "",
   default_connections: 8,
   max_concurrent_downloads: 3,
@@ -42,6 +46,7 @@ export const App: React.FC = () => {
 
   const [addPrompt, setAddPrompt] = useState<Partial<AddDownloadInput> | null>(null);
   const [showAdd, setShowAdd] = useState(false);
+  const [showVideo, setShowVideo] = useState(false);
   const [showBatch, setShowBatch] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [showCaptured, setShowCaptured] = useState(false);
@@ -187,6 +192,7 @@ export const App: React.FC = () => {
             setAddPrompt(null);
             setShowAdd(true);
           }}
+          onOpenVideo={() => setShowVideo(true)}
           onOpenBatch={() => setShowBatch(true)}
           onResumeAll={() => api.resumeAll()}
           onPauseAll={() => api.pauseAll()}
@@ -226,6 +232,11 @@ export const App: React.FC = () => {
             await api.addDownload(input);
           }}
         />
+      )}
+
+      {showVideo && (
+        <VideoDownloadModal settings={settings} onClose={() => setShowVideo(false)}
+          onSubmit={async (input) => { await api.addVideoDownload(input); }} />
       )}
 
       {refreshTask && (

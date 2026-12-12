@@ -41,7 +41,8 @@ Mỗi phase có tiêu chí **"Done when"** rõ ràng để có thể sử dụng
 ## Phase 4: Video/Stream Pipeline (`yt-dlp` + `ffmpeg`) & Power Utilities
 - **Mục tiêu:** Phủ kín toàn bộ tiện ích nâng cao mà người dùng IDM & power user cần.
 - **Hạng mục:**
-  - Tích hợp sidecar `yt-dlp` + `ffmpeg` (và tùy chọn `N_m3u8DL-RE`): tải video 4K/HDR, playlist, phụ đề, tự mux audio+video, tải native HLS/DASH khi không cần DRM.
+  - [x] Tích hợp `yt-dlp` + `ffmpeg`: tự tải công cụ, metadata/thumbnail, chọn format, tải từng video/HLS/DASH không DRM, tự mux audio+video, progress/pause/resume, dùng chung hàng đợi và bridge.
+  - [ ] Mở rộng playlist, phụ đề, tùy chọn `N_m3u8DL-RE` và hỗ trợ nâng cao 4K/HDR theo từng nguồn.
   - **Batch Wildcard Downloader** (`https://example.com/ep-[01..24].mp4`) + **Site/Gallery Grabber** (quét toàn bộ ảnh/video/file theo bộ lọc từ một trang).
   - **Queue & Scheduler:** Hàng đợi đa luồng, hẹn giờ tải đêm, giới hạn băng thông theo lịch, tự kiểm tra SHA-256/MD5, giải nén `.zip`/`.7z`, tự động Sleep/Shutdown Windows sau khi xong hàng đợi.
 - **Done when:** Tải trọn bộ playlist/HLS stream và chạy được lịch tải qua đêm có kiểm tra hash + tắt máy.

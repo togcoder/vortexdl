@@ -8,6 +8,10 @@ import type {
   InspectResult,
   ManagerEvent,
   TaskRecord,
+  AddVideoDownloadInput,
+  VideoInfo,
+  VideoToolStatus,
+  VideoToolsProgress,
 } from "./types";
 
 export const api = {
@@ -22,6 +26,14 @@ export const api = {
     invoke<InspectResult>("inspect_url", { url, headers }),
   addDownload: (input: AddDownloadInput) =>
     invoke<TaskRecord>("add_download", { input }),
+  inspectVideo: (url: string, headers: Record<string, string> = {}) =>
+    invoke<VideoInfo>("inspect_video", { url, headers }),
+  addVideoDownload: (input: AddVideoDownloadInput) =>
+    invoke<TaskRecord>("add_video_download", { input }),
+  getVideoToolStatus: () => invoke<VideoToolStatus>("get_video_tool_status"),
+  downloadVideoTools: () => invoke<VideoToolStatus>("download_video_tools"),
+  subscribeVideoToolsProgress: (handler: (progress: VideoToolsProgress) => void): Promise<UnlistenFn> =>
+    listen<VideoToolsProgress>("vortex://video-tools-progress", (event) => handler(event.payload)),
   expandBatchPreview: (pattern: string) =>
     invoke<string[]>("expand_batch_preview", { pattern }),
   addBatchDownloads: (pattern: string, connections: number | null, autoStart: boolean) =>

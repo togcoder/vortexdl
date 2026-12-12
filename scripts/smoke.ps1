@@ -48,17 +48,20 @@ if (Test-Bridge $Port) {
 }
 
 $work = Join-Path ([System.IO.Path]::GetTempPath()) ("vortex-smoke-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
-$roaming = Join-Path $work 'Roaming'
+$appData = Join-Path $work 'AppData'
 $local = Join-Path $work 'Local'
 $downloads = Join-Path $work 'Downloads'
-New-Item -ItemType Directory -Force -Path $roaming, $local, $downloads | Out-Null
+New-Item -ItemType Directory -Force -Path $appData, $local, $downloads | Out-Null
 
 Write-Host "==> isolated profile: $work" -ForegroundColor Cyan
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = (Resolve-Path $ExePath).Path
 $psi.UseShellExecute = $false
 $psi.WorkingDirectory = Split-Path -Parent (Resolve-Path $ExePath).Path
-$psi.EnvironmentVariables['APPDATA'] = $roaming
+# The app honours this for its SQLite DB + video tools, so the smoke run never
+# touches the real %APPDATA%\dev.togcoder.vortexdl profile.
+$psi.EnvironmentVariables['VORTEXDL_APP_DATA_DIR'] = $appData
+# Keep the WebView2 cache out of the real profile as well.
 $psi.EnvironmentVariables['LOCALAPPDATA'] = $local
 $proc = [System.Diagnostics.Process]::Start($psi)
 

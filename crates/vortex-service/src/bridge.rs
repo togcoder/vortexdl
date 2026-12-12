@@ -1,7 +1,7 @@
 use crate::manager::{DownloadManager, ServiceError};
 use crate::models::{
-    AddDownloadInput, BridgeStatus, CapturedMediaBatch, CapturedMediaItem, ManagerEvent,
-    RefreshUrlInput, TaskRecord,
+    AddDownloadInput, AddVideoDownloadInput, BridgeStatus, CapturedMediaBatch, CapturedMediaItem,
+    ManagerEvent, RefreshUrlInput, TaskRecord,
 };
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
@@ -39,12 +39,24 @@ pub async fn start_bridge(
 
     let app = Router::new()
         .route("/api/v1/health", get(health_handler))
-        .route("/api/v1/downloads", get(list_downloads_handler).post(add_download_handler))
+        .route(
+            "/api/v1/downloads",
+            get(list_downloads_handler).post(add_download_handler),
+        )
         .route("/api/v1/downloads/{id}/url", patch(refresh_url_handler))
         .route(
             "/api/v1/media/captured",
             get(list_media_handler).post(record_media_handler),
         )
+        .route(
+            "/api/v1/video/download",
+            axum::routing::post(add_video_handler),
+        )
+        .route(
+            "/api/v1/video/inspect",
+            axum::routing::post(inspect_video_handler),
+        )
+        .route("/api/v1/video/tools", get(video_tools_handler))
         .route("/api/v1/events", get(ws_events_handler))
         .layer(cors)
         .with_state(manager.clone());
@@ -80,17 +92,46 @@ async fn add_download_handler(
 ) -> impl IntoResponse {
     if !input.auto_start && !input.create_paused {
         mgr.emit_event(ManagerEvent::IncomingBridgePrompt { input });
-        return (
-            StatusCode::ACCEPTED,
-            Json(json!({ "status": "prompted" })),
-        )
-            .into_response();
+        return (StatusCode::ACCEPTED, Json(json!({ "status": "prompted" }))).into_response();
     }
 
     match mgr.add_download(input).await {
         Ok(task) => (StatusCode::CREATED, Json(task)).into_response(),
         Err(err) => map_service_error(err).into_response(),
     }
+}
+
+#[derive(serde::Deserialize)]
+struct VideoInspectInput {
+    url: String,
+    #[serde(default)]
+    headers: std::collections::HashMap<String, String>,
+}
+
+async fn add_video_handler(
+    State(mgr): State<Arc<DownloadManager>>,
+    Json(input): Json<AddVideoDownloadInput>,
+) -> impl IntoResponse {
+    match mgr.add_video_download(input).await {
+        Ok(task) => (StatusCode::CREATED, Json(task)).into_response(),
+        Err(err) => map_service_error(err).into_response(),
+    }
+}
+
+async fn inspect_video_handler(
+    State(mgr): State<Arc<DownloadManager>>,
+    Json(input): Json<VideoInspectInput>,
+) -> impl IntoResponse {
+    match mgr.inspect_video_url(&input.url, &input.headers).await {
+        Ok(info) => Json(info).into_response(),
+        Err(err) => map_service_error(err).into_response(),
+    }
+}
+
+async fn video_tools_handler(
+    State(mgr): State<Arc<DownloadManager>>,
+) -> Json<crate::video::VideoToolStatus> {
+    Json(mgr.get_video_tool_status())
 }
 
 async fn refresh_url_handler(
@@ -104,7 +145,9 @@ async fn refresh_url_handler(
     }
 }
 
-async fn list_media_handler(State(mgr): State<Arc<DownloadManager>>) -> Json<Vec<CapturedMediaItem>> {
+async fn list_media_handler(
+    State(mgr): State<Arc<DownloadManager>>,
+) -> Json<Vec<CapturedMediaItem>> {
     Json(mgr.list_captured_media())
 }
 
