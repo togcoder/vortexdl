@@ -42,6 +42,9 @@ enum ServerMode {
     ExpiringToken403,
     RateLimit429,
     ThrottledForPause,
+    /// Simulates a CDN that would gzip a byte-range response when the client advertises
+    /// `Accept-Encoding: gzip` (raw.githubusercontent.com does exactly this).
+    GzipTrap,
 }
 
 struct MockState {
@@ -56,6 +59,7 @@ struct MockState {
     fresh_requested_byte_zero: AtomicBool,
     in_flight: AtomicUsize,
     rate_limit_hits: AtomicUsize,
+    gzip_requests: AtomicUsize,
 }
 
 async fn spawn_mock_server(mode: ServerMode, payload: Vec<u8>) -> (String, Arc<MockState>) {
@@ -73,6 +77,7 @@ async fn spawn_mock_server(mode: ServerMode, payload: Vec<u8>) -> (String, Arc<M
         fresh_requested_byte_zero: AtomicBool::new(false),
         in_flight: AtomicUsize::new(0),
         rate_limit_hits: AtomicUsize::new(0),
+        gzip_requests: AtomicUsize::new(0),
     });
 
     let srv_state = state.clone();
@@ -113,6 +118,7 @@ async fn spawn_mock_server(mode: ServerMode, payload: Vec<u8>) -> (String, Arc<M
                 let target = parts.next().unwrap_or("/");
 
                 let mut range_hdr: Option<(u64, u64)> = None;
+                let mut accept_encoding: Option<String> = None;
                 for line in lines {
                     if let Some((k, v)) = line.split_once(':') {
                         if k.trim().eq_ignore_ascii_case("range") {
@@ -124,6 +130,25 @@ async fn spawn_mock_server(mode: ServerMode, payload: Vec<u8>) -> (String, Arc<M
                                 }
                             }
                         }
+                        if k.trim().eq_ignore_ascii_case("accept-encoding") {
+                            accept_encoding = Some(v.trim().to_ascii_lowercase());
+                        }
+                    }
+                }
+
+                // Trap: a CDN honoring `Accept-Encoding: gzip` would answer a byte-range
+                // request with a gzipped payload whose length no longer matches Content-Range.
+                if matches!(st.mode, ServerMode::GzipTrap) {
+                    let advertises_compression = accept_encoding.as_deref().is_some_and(|v| {
+                        v.contains("gzip") || v.contains("br") || v.contains("deflate")
+                    });
+                    if advertises_compression {
+                        st.gzip_requests.fetch_add(1, Ordering::Relaxed);
+                        let resp = "HTTP/1.1 206 Partial Content\r\nContent-Encoding: gzip\r\n\
+                                    Content-Length: 12\r\nContent-Range: bytes 0-11/12\r\n\
+                                    Connection: close\r\n\r\nnot-a-gzip!!";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
                     }
                 }
 
@@ -287,6 +312,41 @@ async fn auto_resumes_after_mid_download_network_outage() {
     assert!(
         srv.failed_attempts_during_outage.load(Ordering::Relaxed) >= 4,
         "expected multiple failed reconnect attempts during outage"
+    );
+}
+
+#[tokio::test]
+async fn byte_range_downloads_never_advertise_or_decode_compression() {
+    // Regression: GitHub raw / many CDNs answer a Range request with a gzipped body when the
+    // client advertises `Accept-Encoding: gzip`. The decoded length then disagrees with
+    // Content-Range, which used to surface as "error decoding response body" and an endless
+    // WaitingForNetwork loop. The engine must request `Accept-Encoding: identity`.
+    let (payload, expected_sha) = make_payload(128 * 1024);
+    let (base_url, srv) = spawn_mock_server(ServerMode::GzipTrap, payload).await;
+
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("identity.bin");
+    let mut req = DownloadRequest::new(format!("{base_url}/identity.bin"), &dest);
+    req.connections = 4;
+    req.verify_sha256 = true;
+
+    let engine = test_engine();
+    let outcome = engine
+        .download(&req, Arc::new(SpeedLimiter::new(0)), CancellationToken::new(), None)
+        .await
+        .expect("byte-range download must survive a server that offers gzip");
+
+    match outcome {
+        DownloadOutcome::Completed { total_bytes, sha256, .. } => {
+            assert_eq!(total_bytes, 128 * 1024);
+            assert_eq!(sha256.as_deref(), Some(expected_sha.as_str()));
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+    assert_eq!(
+        srv.gzip_requests.load(Ordering::Relaxed),
+        0,
+        "engine must force Accept-Encoding: identity for byte-range downloads"
     );
 }
 

@@ -11,8 +11,9 @@ use crate::storage::{
 use crate::state::{DownloadEvent, DownloadOutcome, DownloadState, ProgressSnapshot};
 use futures_util::StreamExt;
 use reqwest::header::{
-    HeaderMap, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
-    ETAG, LAST_MODIFIED, RANGE, RETRY_AFTER,
+    HeaderMap, HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION,
+    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED, RANGE,
+    RETRY_AFTER,
 };
 use reqwest::{Client, StatusCode};
 use std::fs::{File, OpenOptions};
@@ -99,10 +100,24 @@ pub struct HttpEngine {
 
 impl HttpEngine {
     pub fn new(client_cfg: HttpClientConfig, policy: ResiliencePolicy) -> Result<Self, VortexError> {
+        // Byte-range downloads require a byte-exact wire representation. Transparent
+        // decompression (or advertising gzip/br/deflate) corrupts offsets: a CDN that answers
+        // `Range: bytes=a-b` with `Content-Encoding: gzip` makes the decoded body length differ
+        // from Content-Range/Content-Length, which used to surface as "error decoding response
+        // body" and an endless WaitingForNetwork loop. Force `Accept-Encoding: identity` and
+        // disable reqwest's automatic decoding so every byte written to `.part` is a byte of
+        // the original file.
+        let mut default_headers = HeaderMap::new();
+        default_headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+
         let mut builder = Client::builder()
             .user_agent(&client_cfg.user_agent)
             .connect_timeout(client_cfg.connect_timeout)
-            .read_timeout(client_cfg.read_timeout);
+            .read_timeout(client_cfg.read_timeout)
+            .default_headers(default_headers)
+            .no_gzip()
+            .no_brotli()
+            .no_deflate();
 
         if client_cfg.no_proxy {
             builder = builder.no_proxy();
@@ -198,6 +213,20 @@ impl HttpEngine {
                         let wait = retry_after.unwrap_or_else(|| self.policy.backoff_for_attempt(server_attempts));
                         if sleep_or_cancel(wait, cancel).await {
                             return Err(VortexError::Network("cancelled during server backoff".into()));
+                        }
+                    }
+                    ErrorClass::TransientBody => {
+                        server_attempts = server_attempts.saturating_add(1);
+                        if server_attempts > self.policy.max_server_retries {
+                            return Err(VortexError::Network(format!(
+                                "response body could not be decoded after {server_attempts} attempts: {message}"
+                            )));
+                        }
+                        let wait = self.policy.backoff_for_attempt(server_attempts);
+                        if sleep_or_cancel(wait, cancel).await {
+                            return Err(VortexError::Network(
+                                "cancelled during body-retry backoff".into(),
+                            ));
                         }
                     }
                     ErrorClass::FatalHttp(status) => {
@@ -640,6 +669,13 @@ impl HttpEngine {
                 }
             }
 
+            if let Some(encoding) = foreign_content_encoding(resp.headers()) {
+                return Err(VortexError::Network(format!(
+                    "server sent Content-Encoding '{encoding}' for a single-stream download; \
+                     byte-accurate progress is impossible"
+                )));
+            }
+
             let mut file = OpenOptions::new()
                 .create(true)
                 .write(true)
@@ -647,7 +683,8 @@ impl HttpEngine {
                 .open(part)?;
             let mut written: u64 = 0;
             let mut stream = resp.bytes_stream();
-            let mut stream_err: Option<String> = None;
+            let mut stream_err: Option<AttemptFault> = None;
+            let mut body_attempts: u32 = 0;
 
             loop {
                 tokio::select! {
@@ -668,14 +705,21 @@ impl HttpEngine {
                                 written += chunk.len() as u64;
                                 outage_start = None;
                                 net_attempts = 0;
+                                body_attempts = 0;
                             }
                             Ok(Some(Err(e))) => {
-                                stream_err = Some(e.to_string());
+                                stream_err = Some(AttemptFault {
+                                    class: classify_reqwest_error(&e),
+                                    message: e.to_string(),
+                                });
                                 break;
                             }
                             Ok(None) => break,
                             Err(_) => {
-                                stream_err = Some("single-stream read timeout".into());
+                                stream_err = Some(AttemptFault {
+                                    class: ErrorClass::TransientNetwork,
+                                    message: "single-stream read timeout".into(),
+                                });
                                 break;
                             }
                         }
@@ -683,8 +727,26 @@ impl HttpEngine {
                 }
             }
 
-            if let Some(reason) = stream_err {
+            if let Some(fault) = stream_err {
+                let AttemptFault { class, message } = fault;
+                if class == ErrorClass::TransientBody {
+                    body_attempts += 1;
+                    if body_attempts > self.policy.max_server_retries {
+                        return Err(VortexError::Network(format!(
+                            "response body could not be decoded after {body_attempts} attempts: {message}"
+                        )));
+                    }
+                    let backoff = self.policy.backoff_for_attempt(body_attempts);
+                    if sleep_or_cancel(backoff, &cancel).await {
+                        return Ok(DownloadOutcome::Paused {
+                            downloaded_bytes: written,
+                            total_bytes: remote.identity.size,
+                        });
+                    }
+                    continue;
+                }
                 // Non-resumable stream dropped mid-way: restart cleanly from byte 0 if within budget.
+                let reason = message;
                 let start = *outage_start.get_or_insert_with(Instant::now);
                 if let Some(max_wait) = self.policy.max_network_wait {
                     if start.elapsed() >= max_wait {
@@ -930,6 +992,20 @@ async fn worker_loop(shared: Arc<SharedTransfer>, worker_id: usize) {
                             break;
                         }
                     }
+                    ErrorClass::TransientBody => {
+                        let attempt = shared.server_attempts.fetch_add(1, Ordering::AcqRel) + 1;
+                        if attempt > shared.policy.max_server_retries {
+                            shared.set_terminal(TerminalStop::Fatal(VortexError::Network(format!(
+                                "response body could not be decoded after {attempt} attempts: {}",
+                                fault.message
+                            ))));
+                            break;
+                        }
+                        let wait = shared.policy.backoff_for_attempt(attempt);
+                        if sleep_or_cancel(wait, &shared.abort_token).await {
+                            break;
+                        }
+                    }
                     ErrorClass::TransientNetwork => {
                         if !handle_transient_backoff(&shared, &fault.message).await {
                             break;
@@ -1023,6 +1099,16 @@ async fn fetch_segment(
         });
     }
 
+    if let Some(encoding) = foreign_content_encoding(resp.headers()) {
+        return Err(AttemptFault {
+            class: ErrorClass::TransientBody,
+            message: format!(
+                "server ignored Accept-Encoding: identity and returned Content-Encoding '{encoding}' \
+                 for a byte-range request"
+            ),
+        });
+    }
+
     let _live = LiveTransferGuard::enter(&shared.active_transfers);
     let mut body = resp.bytes_stream();
     let mut window_start = Instant::now();
@@ -1109,6 +1195,15 @@ async fn probe_once(
 
     let head_status = head_resp.status();
     if head_status.is_success() {
+        if let Some(encoding) = foreign_content_encoding(head_resp.headers()) {
+            return Err(AttemptFault {
+                class: ErrorClass::TransientBody,
+                message: format!(
+                    "server ignored Accept-Encoding: identity and returned Content-Encoding '{encoding}'; \
+                     reported size would not match the file on disk"
+                ),
+            });
+        }
         let final_url = head_resp.url().to_string();
         let size_opt = parse_content_length(head_resp.headers());
         let accept_ranges = header_str(head_resp.headers(), ACCEPT_RANGES);
@@ -1169,6 +1264,15 @@ async fn probe_once(
 
     let status = get_resp.status();
     if status == StatusCode::PARTIAL_CONTENT {
+        if let Some(encoding) = foreign_content_encoding(get_resp.headers()) {
+            return Err(AttemptFault {
+                class: ErrorClass::TransientBody,
+                message: format!(
+                    "server ignored Accept-Encoding: identity and returned Content-Encoding '{encoding}' \
+                     for a probe request"
+                ),
+            });
+        }
         let final_url = get_resp.url().to_string();
         let total = header_str(get_resp.headers(), CONTENT_RANGE)
             .and_then(|cr| parse_content_range_total(&cr))
@@ -1189,6 +1293,15 @@ async fn probe_once(
     }
 
     if status.is_success() {
+        if let Some(encoding) = foreign_content_encoding(get_resp.headers()) {
+            return Err(AttemptFault {
+                class: ErrorClass::TransientBody,
+                message: format!(
+                    "server ignored Accept-Encoding: identity and returned Content-Encoding '{encoding}' \
+                     for a probe request"
+                ),
+            });
+        }
         let final_url = get_resp.url().to_string();
         let len = parse_content_length(get_resp.headers());
         return Ok(RemoteFile {
@@ -1249,6 +1362,19 @@ fn header_str(headers: &HeaderMap, name: reqwest::header::HeaderName) -> Option<
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// Returns the response `Content-Encoding` when it is something other than `identity`.
+/// Such a response cannot be written at byte offsets safely, so the transfer must abort.
+fn foreign_content_encoding(headers: &HeaderMap) -> Option<String> {
+    header_str(headers, CONTENT_ENCODING).and_then(|enc| {
+        let lowered = enc.trim().to_ascii_lowercase();
+        if lowered.is_empty() || lowered == "identity" {
+            None
+        } else {
+            Some(enc)
+        }
+    })
 }
 
 fn parse_content_length(headers: &HeaderMap) -> Option<u64> {

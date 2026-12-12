@@ -42,6 +42,10 @@ pub enum VortexError {
 pub enum ErrorClass {
     /// DNS failure, TCP reset, timeout, unexpected EOF, or low-speed stall.
     TransientNetwork,
+    /// Bytes arrived but the response body could not be decoded (Content-Length mismatch,
+    /// broken/unsupported content-encoding, corrupt framing). Retried with a bounded budget:
+    /// an unbounded "waiting for network" loop here would hide a permanently broken server.
+    TransientBody,
     /// HTTP 429 rate limiting, optionally carrying server `Retry-After`.
     RateLimited(Option<Duration>),
     /// HTTP 408/500/502/503/504 temporary server fault.
@@ -74,6 +78,12 @@ pub fn classify_reqwest_error(err: &reqwest::Error) -> ErrorClass {
     if err.is_builder() {
         return ErrorClass::FatalHttp(0);
     }
+    // NOTE: `is_decode()` must stay in the patient `TransientNetwork` bucket. A dropped TCP
+    // connection mid-body and a broken content-encoding both surface as reqwest decode errors,
+    // and a real network outage must never consume the bounded retry budget — otherwise an
+    // overnight Wi-Fi drop turns into a hard failure. Genuinely non-negotiable encoding
+    // problems are detected explicitly from the response headers (see `foreign_content_encoding`
+    // in engine.rs) and classified as `TransientBody` there.
     if err.is_timeout() || err.is_connect() || err.is_request() || err.is_body() || err.is_decode() {
         return ErrorClass::TransientNetwork;
     }

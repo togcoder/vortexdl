@@ -163,3 +163,57 @@ body {
   font-size: 11px;
   color: #8b9bb4;
 }
+
+.page-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  max-height: 56px;
+  overflow-y: auto;
+}
+
+.section-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.status {
+  margin: 0;
+  color: #a7f3d0;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.status.error {
+  color: #fca5a5;
+}
+
+.item-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.mime {
+  overflow-wrap: anywhere;
+}
+
+.input {
+  min-width: 0;
+}
+
+.btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.btn:focus-visible,
+.input:focus-visible {
+  outline: 2px solid #7dd3fc;
+  outline-offset: 2px;
+}
+
+.item-url {
+  max-height: 72px;
+  overflow-y: auto;
+}

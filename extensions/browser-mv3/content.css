@@ -1,0 +1,105 @@
+/* Every selector requires a shadow host: declaring this file in content_scripts
+   never applies styles to the page itself. content.js loads it into a <style>. */
+:host {
+  all: initial !important;
+  position: fixed !important;
+  right: var(--vortex-right, 20px) !important;
+  bottom: var(--vortex-bottom, 20px) !important;
+  z-index: 2147483647 !important;
+  display: block !important;
+  font-family: "Segoe UI", Arial, sans-serif !important;
+  font-size: 13px !important;
+  line-height: 1.4 !important;
+  color: #e5ecf6 !important;
+  color-scheme: dark !important;
+  direction: ltr !important;
+  text-align: left !important;
+}
+:host([hidden]) { display: none !important; }
+:host *, :host *::before, :host *::after { box-sizing: border-box; }
+:host [hidden] { display: none !important; }
+:host .vortex-shell { display: flex; flex-direction: column; align-items: flex-end; gap: 10px; }
+:host button {
+  font: inherit;
+  border: 1px solid #33455f;
+  border-radius: 8px;
+  padding: 7px 10px;
+  background: #1b263d;
+  color: #e5ecf6;
+  cursor: pointer;
+  line-height: 1.4;
+}
+:host button:hover { background: #263751; }
+:host button:focus-visible { outline: 2px solid #7dd3fc; outline-offset: 3px; }
+:host button:disabled { opacity: .65; cursor: wait; }
+:host .vortex-primary { background: #0284c7; border-color: #0284c7; color: #fff; }
+:host .vortex-primary:hover { background: #0369a1; }
+:host .vortex-launcher {
+  position: relative;
+  width: 56px;
+  height: 56px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #0ea5e9, #2563eb);
+  border: 1px solid #7dd3fc;
+  box-shadow: 0 5px 24px #0006;
+  font-size: 24px;
+  font-weight: 800;
+  color: #fff;
+  touch-action: none;
+  user-select: none;
+}
+:host .vortex-badge {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  min-width: 23px;
+  padding: 2px 5px;
+  background: #e0f2fe;
+  color: #075985;
+  border: 2px solid #111827;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 700;
+}
+:host .vortex-panel {
+  width: min(360px, calc(100vw - 24px));
+  max-height: max(100px, calc(100dvh - 100px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: #111827;
+  border: 1px solid #33455f;
+  border-radius: 12px;
+  box-shadow: 0 8px 32px #0007;
+}
+:host .vortex-header {
+  display: flex;
+  gap: 12px;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 12px;
+  background: #182338;
+  cursor: move;
+  touch-action: none;
+  user-select: none;
+}
+:host .vortex-title { font-size: 14px; font-weight: 700; }
+:host .vortex-collapse { padding: 3px 9px; font-size: 18px; }
+:host .vortex-body { padding: 12px; overflow: auto; display: grid; gap: 10px; }
+:host .vortex-video { width: 100%; white-space: normal; }
+:host .vortex-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+:host .vortex-count, :host .vortex-empty { color: #a7b6cb; font-size: 12px; }
+:host .vortex-list { display: grid; gap: 8px; }
+:host .vortex-item { padding: 9px; border: 1px solid #2b3b55; border-radius: 8px; background: #151e30; }
+:host .vortex-url { color: #93c5fd; font: 11px/1.5 Consolas, monospace; overflow-wrap: anywhere; max-height: 66px; overflow-y: auto; }
+:host .vortex-meta { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 8px; }
+:host .vortex-mime { overflow-wrap: anywhere; color: #a7b6cb; font-size: 11px; }
+:host .vortex-meta button { flex-shrink: 0; }
+:host .vortex-status { margin: 0; font-size: 12px; overflow-wrap: anywhere; color: #a7f3d0; }
+:host .vortex-status[data-error="true"] { color: #fca5a5; }
+:host .vortex-hint { color: #91a3bd; font-size: 11px; }
+@media (prefers-reduced-motion: no-preference) {
+  :host button { transition: background-color .15s; }
+}

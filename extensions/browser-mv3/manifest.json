@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "VortexDL Companion",
-  "version": "0.1.0",
-  "description": "IDM-style download interceptor, MV3 HLS/DASH media sniffer, and one-click Refresh Address bridge for VortexDL.",
+  "version": "0.2.0",
+  "description": "Bắt link tải và HLS/DASH, tải video trang hiện tại và gia hạn link qua VortexDL Desktop.",
   "permissions": [
     "downloads",
     "webRequest",
@@ -19,8 +19,35 @@
     "service_worker": "background.js",
     "type": "module"
   },
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
   "action": {
     "default_title": "VortexDL Companion — Media & Refresh Bridge",
-    "default_popup": "popup.html"
-  }
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/16.png",
+      "32": "icons/32.png",
+      "48": "icons/48.png",
+      "128": "icons/128.png"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "css": ["content.css"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["content.css"],
+      "matches": ["http://*/*", "https://*/*"]
+    }
+  ]
 }
