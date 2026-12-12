@@ -104,7 +104,7 @@ System Tray, và Local Bridge tại `http://127.0.0.1:17171`.
 - **Hẹn giờ:** ô giờ máy tính trong Thêm URL, chip ⏰ cho phép huỷ. Giữ app chạy (có thể thu xuống tray); tác vụ đã đến hạn được phục hồi khi mở lại. Bấm tải tiếp thủ công sẽ bắt đầu ngay và xoá lịch.
 - **SHA-256 mong đợi:** nhập 64 ký tự hex (hoặc `sha256:`) cho HTTP/video. Tự tính hash, hiện **SHA OK** hoặc **SHA sai**; sai hash chuyển Failed và giữ file cuối để kiểm tra.
 - **Cài đặt → Tiện ích nâng cao:** bật clipboard (chỉ gợi ý Thêm/Bỏ qua, không tự tải), tự giải nén ZIP bằng Windows PowerShell, thông báo Windows và hành động khi hàng đợi hoàn tất.
-- **Tắt/ngủ/ngủ đông:** đếm ngược một lần mỗi phiên, chỉ sau khi có task mới hoàn tất; NeedsRefresh và tác vụ đang xử lý chặn hành động. Banner có Huỷ/Thực hiện ngay. Mặc định chỉ mô phỏng và ghi `would run`; muốn thực hiện thật phải khởi chạy app với biến môi trường `VORTEXDL_ALLOW_POWER_ACTION=1`. Kiểm thử tự động dùng `VORTEXDL_TEST_MODE=1` để tắt notification.
+- **Tắt/ngủ/ngủ đông:** đếm ngược một lần mỗi phiên, chỉ sau khi có task mới hoàn tất; NeedsRefresh và tác vụ đang xử lý chặn hành động. Banner có Huỷ/Thực hiện ngay. Hành động chạy thật khi bạn chủ động chọn trong Cài đặt; các bài kiểm thử tự động chạy ở chế độ mô phỏng (`VORTEXDL_TEST_MODE=1`), và có thể ép mô phỏng thủ công bằng `VORTEXDL_ALLOW_POWER_ACTION=0`.
 - **Tải hàng loạt → Quét trang:** lấy href/src của HTML tĩnh, resolve link tương đối, lọc đuôi, chọn link để thêm/tải. Không chạy JavaScript, không crawl trang con; giới hạn 500 link và HTML 8 MiB/30 giây.
 
 ### 2. Cài Extension trình duyệt MV3 (Chrome / Edge / Brave)

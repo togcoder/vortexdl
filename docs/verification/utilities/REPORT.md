@@ -124,14 +124,14 @@ VortexDL/vortexdl-desktop remaining=0
 
 - Scheduler chạy interval 1 giây cùng bridge, tái sử dụng slot worker hiện có, xoá lịch khi worker bắt đầu. Huỷ lịch Queued → Paused. Resume All/startup không khởi chạy task tương lai trước hạn.
 - Hash mismatch giữ file cuối, chỉ emit Failed sau đối chiếu; không chạy auto-extract hoặc tính completion-session cho file sai.
-- Power countdown chỉ một lần/phiên và bỏ qua completions DB cũ, NeedsRefresh chặn. Default dry-run `would run`; chỉ VORTEXDL_ALLOW_POWER_ACTION=1 cho phép thực hiện thật. Shutdown `/s /t 0`, hibernate `/h`, sleep dùng typed PowerShell P/Invoke SetSuspendState(false,false,false), tránh signature rundll32.
+- Power countdown chỉ một lần/phiên và bỏ qua completions DB cũ, NeedsRefresh chặn. Hành động chạy thật khi người dùng chủ động chọn trong Settings; bộ test tự động (`VORTEXDL_TEST_MODE=1`) và `cargo test` luôn dry-run, có thể ép dry-run thủ công bằng `VORTEXDL_ALLOW_POWER_ACTION=0`. Shutdown `/s /t 0`, hibernate `/h`, sleep dùng typed PowerShell P/Invoke SetSuspendState(false,false,false), tránh signature rundll32.
 - ZIP dùng Expand-Archive async, timeout 120s, literal path/apostrophe escape, giữ Completed và ghi lỗi phụ. Worker giữ slot khi hook chạy để countdown không tắt máy lúc đang giải nén.
 - Clipboard FFI user32/kernel32 thủ công; dùng reqwest::Url re-export thay thêm url crate.
 - Dependency mới duy nhất khai báo trực tiếp: tauri-plugin-notification="2", resolved v2.8.1 (notify-rust/tauri-winrt-notification transitive). Không thêm npm package. Cargo.lock được repository ignore từ trước.
 
 ## 5. Giới hạn / chưa chạy thật
 
-- Không thực hiện shutdown/sleep/hibernate thật; không bật env cho phép, chỉ test logic/dry-run/cancel để bảo vệ máy.
+- Không thực hiện shutdown/sleep/hibernate thật trong bài kiểm chứng (runner đặt `VORTEXDL_TEST_MODE=1` và chỉ test logic/dry-run/cancel để bảo vệ máy); logic lệnh nguồn Windows đã được viết và có thể kiểm tra thủ công.
 - Notification được tích hợp/build nhưng tắt trong test tự động bằng VORTEXDL_TEST_MODE=1; cần Windows cho phép toast/Focus Assist để thấy notification thật.
 - Lịch cần app còn chạy; không tự đánh thức/mở app theo Windows Task Scheduler. Video có thể hẹn qua command/endpoint sau enqueue Paused; UI lịch trực tiếp chỉ trong Add URL như phạm vi yêu cầu.
 - Grabber HTML tĩnh, chỉ lọc đuôi file, không crawl trang con/JavaScript/regex tuỳ ý. Giới hạn 500 link, 8 MiB, timeout 30s.

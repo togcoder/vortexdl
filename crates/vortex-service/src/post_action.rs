@@ -130,7 +130,17 @@ impl PostActionController {
 }
 
 fn real_power_actions_allowed() -> bool {
-    !cfg!(test) && std::env::var("VORTEXDL_ALLOW_POWER_ACTION").as_deref() == Ok("1")
+    if cfg!(test) {
+        return false;
+    }
+    // Automated runs (live-test.ps1, CI) set VORTEXDL_TEST_MODE=1 and must never power off
+    // the machine. A real user who explicitly selected "Tắt máy/Ngủ/Ngủ đông" in Settings
+    // expects the action to happen, so dry-run is not the default outside tests.
+    if std::env::var("VORTEXDL_TEST_MODE").as_deref() == Ok("1") {
+        return false;
+    }
+    // Escape hatch for cautious manual runs: VORTEXDL_ALLOW_POWER_ACTION=0 forces dry-run.
+    std::env::var("VORTEXDL_ALLOW_POWER_ACTION").as_deref() != Ok("0")
 }
 
 #[cfg(windows)]
