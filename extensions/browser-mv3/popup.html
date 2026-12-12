@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>VortexDL Companion</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="header">
+      <div class="brand">
+        <span class="logo">V</span>
+        <span>VortexDL Companion</span>
+      </div>
+      <span id="bridge-badge" class="badge offline">Đang kiểm tra...</span>
+    </header>
+
+    <section class="card">
+      <div class="section-title">Tải nhanh URL hiện tại</div>
+      <div class="row">
+        <input id="quick-url" class="input" placeholder="Dán link tải vào đây..." />
+        <button id="quick-send" class="btn primary">Tải</button>
+      </div>
+    </section>
+
+    <section id="refresh-section" class="card hidden">
+      <div class="section-title warn">Link hết hạn cần gia hạn (NeedsRefresh)</div>
+      <div id="refresh-list" class="list"></div>
+    </section>
+
+    <section class="card">
+      <div class="section-title">Media bắt được trên tab (<span id="media-count">0</span>)</div>
+      <div id="media-list" class="list empty">Chưa phát hiện luồng media (.m3u8/.mpd/.mp4).</div>
+    </section>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

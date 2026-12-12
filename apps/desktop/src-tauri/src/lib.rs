@@ -1,0 +1,342 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_opener::OpenerExt;
+use tokio_util::sync::CancellationToken;
+use vortex_core::{HttpClientConfig, ResiliencePolicy};
+use vortex_service::{
+    expand_batch_urls, spawn_network_monitor, start_bridge, AddDownloadInput, AppSettings,
+    BridgeStatus, CapturedMediaItem, DownloadManager, InspectResult, ManagerEvent,
+    RefreshUrlInput, TaskRecord,
+};
+
+struct DesktopState {
+    manager: Arc<DownloadManager>,
+    shutdown: CancellationToken,
+}
+
+#[tauri::command]
+fn list_tasks(state: State<'_, DesktopState>) -> Vec<TaskRecord> {
+    state.manager.list_tasks()
+}
+
+#[tauri::command]
+fn get_settings(state: State<'_, DesktopState>) -> AppSettings {
+    state.manager.get_settings()
+}
+
+#[tauri::command]
+fn update_settings(
+    state: State<'_, DesktopState>,
+    settings: AppSettings,
+) -> Result<AppSettings, String> {
+    state
+        .manager
+        .update_settings(settings)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_global_speed_limit_kbps(
+    state: State<'_, DesktopState>,
+    kbps: u64,
+) -> Result<AppSettings, String> {
+    state
+        .manager
+        .set_global_speed_limit_kbps(kbps)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_bridge_status(state: State<'_, DesktopState>) -> BridgeStatus {
+    state.manager.bridge_status()
+}
+
+#[tauri::command]
+async fn inspect_url(
+    state: State<'_, DesktopState>,
+    url: String,
+    headers: Option<HashMap<String, String>>,
+) -> Result<InspectResult, String> {
+    state
+        .manager
+        .inspect_url(&url, &headers.unwrap_or_default())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn add_download(
+    state: State<'_, DesktopState>,
+    input: AddDownloadInput,
+) -> Result<TaskRecord, String> {
+    state
+        .manager
+        .add_download(input)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn expand_batch_preview(pattern: String) -> Result<Vec<String>, String> {
+    expand_batch_urls(&pattern, 250)
+}
+
+#[tauri::command]
+async fn add_batch_downloads(
+    state: State<'_, DesktopState>,
+    pattern: String,
+    connections: Option<usize>,
+    auto_start: bool,
+) -> Result<Vec<TaskRecord>, String> {
+    state
+        .manager
+        .add_batch(&pattern, connections, auto_start)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn pause_task(state: State<'_, DesktopState>, id: String) -> Result<(), String> {
+    state.manager.pause(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn resume_task(state: State<'_, DesktopState>, id: String) -> Result<(), String> {
+    state
+        .manager
+        .start_or_resume(&id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn pause_all(state: State<'_, DesktopState>) {
+    state.manager.pause_all();
+}
+
+#[tauri::command]
+async fn resume_all(state: State<'_, DesktopState>) -> Result<(), String> {
+    state.manager.resume_all().await;
+    Ok(())
+}
+
+#[tauri::command]
+fn clear_completed(state: State<'_, DesktopState>) -> Result<usize, String> {
+    state.manager.clear_completed().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn remove_task(
+    state: State<'_, DesktopState>,
+    id: String,
+    delete_files: bool,
+) -> Result<(), String> {
+    state
+        .manager
+        .remove_task(&id, delete_files)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn refresh_task_url(
+    state: State<'_, DesktopState>,
+    id: String,
+    url: String,
+    headers: Option<HashMap<String, String>>,
+) -> Result<TaskRecord, String> {
+    state
+        .manager
+        .refresh_url(
+            &id,
+            RefreshUrlInput {
+                url,
+                headers,
+                auto_resume: true,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_captured_media(state: State<'_, DesktopState>) -> Vec<CapturedMediaItem> {
+    state.manager.list_captured_media()
+}
+
+#[tauri::command]
+fn open_downloaded_file(app: AppHandle, path: String) -> Result<(), String> {
+    app.opener()
+        .open_path(path, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn show_in_folder(app: AppHandle, path: String) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let _ = &app;
+        std::process::Command::new("explorer")
+            .arg(format!("/select,{}", path))
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let target = std::path::Path::new(&path)
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or(path);
+        app.opener()
+            .open_path(target, None::<&str>)
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn focus_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn setup_tray(app: &AppHandle, manager: Arc<DownloadManager>, shutdown: CancellationToken) -> tauri::Result<()> {
+    let show_item = MenuItem::with_id(app, "show", "Mở VortexDL", true, None::<&str>)?;
+    let resume_item = MenuItem::with_id(app, "resume_all", "Tiếp tục tất cả", true, None::<&str>)?;
+    let pause_item = MenuItem::with_id(app, "pause_all", "Tạm dừng tất cả", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Thoát hoàn toàn", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_item, &resume_item, &pause_item, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::new()
+        .tooltip("VortexDL — Resilient Download Manager")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(move |app, ev| match ev.id().as_ref() {
+            "show" => focus_main_window(app),
+            "resume_all" => {
+                let mgr = manager.clone();
+                tauri::async_runtime::spawn(async move {
+                    mgr.resume_all().await;
+                });
+            }
+            "pause_all" => manager.pause_all(),
+            "quit" => {
+                manager.pause_all();
+                shutdown.cancel();
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, ev| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = ev
+            {
+                focus_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app)?;
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let _ = tracing_subscriber::fmt::try_init();
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let data_dir = app.path().app_data_dir()?;
+            let db_path = data_dir.join("vortexdl.db");
+            let manager = DownloadManager::open(
+                &db_path,
+                HttpClientConfig::default(),
+                ResiliencePolicy::default(),
+            )
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+            let shutdown = CancellationToken::new();
+            let port = manager.get_settings().bridge_port;
+
+            setup_tray(app.handle(), manager.clone(), shutdown.clone())?;
+
+            // Bridge ManagerEvent -> Tauri frontend event stream.
+            let mut rx = manager.subscribe();
+            let app_handle = app.handle().clone();
+            let shutdown_events = shutdown.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = shutdown_events.cancelled() => break,
+                        res = rx.recv() => {
+                            let Ok(ev) = res else { break; };
+                            if matches!(ev, ManagerEvent::IncomingBridgePrompt { .. }) {
+                                focus_main_window(&app_handle);
+                            }
+                            let _ = app_handle.emit("vortex://event", &ev);
+                        }
+                    }
+                }
+            });
+
+            // Start OS network monitor, local HTTP/WS bridge, and optional startup auto-resume.
+            let mgr_bg = manager.clone();
+            let shutdown_bg = shutdown.clone();
+            tauri::async_runtime::spawn(async move {
+                spawn_network_monitor(mgr_bg.clone(), shutdown_bg.clone());
+                if let Err(err) = start_bridge(mgr_bg.clone(), port, shutdown_bg).await {
+                    tracing::error!("failed to start local bridge on port {port}: {err}");
+                }
+                mgr_bg.resume_interrupted_on_startup().await;
+            });
+
+            app.manage(DesktopState { manager, shutdown });
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.app_handle().state::<DesktopState>();
+                if state.manager.get_settings().close_to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else {
+                    state.manager.pause_all();
+                    state.shutdown.cancel();
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            list_tasks,
+            get_settings,
+            update_settings,
+            set_global_speed_limit_kbps,
+            get_bridge_status,
+            inspect_url,
+            add_download,
+            expand_batch_preview,
+            add_batch_downloads,
+            pause_task,
+            resume_task,
+            pause_all,
+            resume_all,
+            clear_completed,
+            remove_task,
+            refresh_task_url,
+            list_captured_media,
+            open_downloaded_file,
+            show_in_folder,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running VortexDL desktop application");
+}

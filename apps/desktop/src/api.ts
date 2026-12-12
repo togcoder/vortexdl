@@ -1,0 +1,43 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  AddDownloadInput,
+  AppSettings,
+  BridgeStatus,
+  CapturedMediaItem,
+  InspectResult,
+  ManagerEvent,
+  TaskRecord,
+} from "./types";
+
+export const api = {
+  listTasks: () => invoke<TaskRecord[]>("list_tasks"),
+  getSettings: () => invoke<AppSettings>("get_settings"),
+  updateSettings: (settings: AppSettings) =>
+    invoke<AppSettings>("update_settings", { settings }),
+  setSpeedLimitKbps: (kbps: number) =>
+    invoke<AppSettings>("set_global_speed_limit_kbps", { kbps }),
+  getBridgeStatus: () => invoke<BridgeStatus>("get_bridge_status"),
+  inspectUrl: (url: string, headers: Record<string, string> = {}) =>
+    invoke<InspectResult>("inspect_url", { url, headers }),
+  addDownload: (input: AddDownloadInput) =>
+    invoke<TaskRecord>("add_download", { input }),
+  expandBatchPreview: (pattern: string) =>
+    invoke<string[]>("expand_batch_preview", { pattern }),
+  addBatchDownloads: (pattern: string, connections: number | null, autoStart: boolean) =>
+    invoke<TaskRecord[]>("add_batch_downloads", { pattern, connections, autoStart }),
+  pauseTask: (id: string) => invoke<void>("pause_task", { id }),
+  resumeTask: (id: string) => invoke<void>("resume_task", { id }),
+  pauseAll: () => invoke<void>("pause_all"),
+  resumeAll: () => invoke<void>("resume_all"),
+  clearCompleted: () => invoke<number>("clear_completed"),
+  removeTask: (id: string, deleteFiles: boolean) =>
+    invoke<void>("remove_task", { id, deleteFiles }),
+  refreshTaskUrl: (id: string, url: string, headers: Record<string, string> | null = null) =>
+    invoke<TaskRecord>("refresh_task_url", { id, url, headers }),
+  listCapturedMedia: () => invoke<CapturedMediaItem[]>("list_captured_media"),
+  openDownloadedFile: (path: string) => invoke<void>("open_downloaded_file", { path }),
+  showInFolder: (path: string) => invoke<void>("show_in_folder", { path }),
+  subscribeEvents: (handler: (ev: ManagerEvent) => void): Promise<UnlistenFn> =>
+    listen<ManagerEvent>("vortex://event", (event) => handler(event.payload)),
+};

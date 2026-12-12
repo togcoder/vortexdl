@@ -9,6 +9,7 @@ use vortex_core::{
     detect_protocol, CategoryRules, DownloadEvent, DownloadOutcome, DownloadRequest,
     DownloadState, HttpClientConfig, HttpEngine, ResiliencePolicy, SpeedLimiter,
 };
+use vortex_service::{spawn_network_monitor, start_bridge, DownloadManager};
 
 #[derive(Parser)]
 #[command(name = "vortex", version, about = "VortexDL — Resilient multi-connection download CLI")]
@@ -43,6 +44,15 @@ enum Commands {
         /// Compute and display SHA-256 checksum on completion.
         #[arg(long)]
         sha256: bool,
+    },
+    /// Run headless DownloadManager + SQLite WAL + Local HTTP/WS Bridge for browser extensions.
+    Daemon {
+        /// Local loopback port for browser bridge.
+        #[arg(short, long, default_value_t = 17171)]
+        port: u16,
+        /// Path to SQLite database file.
+        #[arg(long, default_value = "./vortexdl.db")]
+        db: PathBuf,
     },
 }
 
@@ -196,6 +206,26 @@ async fn main() -> Result<()> {
                     );
                 }
             }
+        }
+        Commands::Daemon { port, db } => {
+            let manager = DownloadManager::open(
+                &db,
+                HttpClientConfig::default(),
+                ResiliencePolicy::default(),
+            )?;
+            manager.resume_interrupted_on_startup().await;
+            let shutdown = CancellationToken::new();
+            spawn_network_monitor(manager.clone(), shutdown.clone());
+            let bridge = start_bridge(manager, port, shutdown.clone()).await?;
+            println!(
+                "VortexDL daemon listening on http://{} (DB: {})",
+                bridge.local_addr,
+                db.display()
+            );
+            println!("Press Ctrl+C to pause active transfers cleanly and exit.");
+            let _ = tokio::signal::ctrl_c().await;
+            shutdown.cancel();
+            let _ = bridge.join_handle.await;
         }
     }
 

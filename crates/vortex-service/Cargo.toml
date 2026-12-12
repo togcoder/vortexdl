@@ -1,0 +1,28 @@
+[package]
+name = "vortex-service"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Orchestration, SQLite WAL persistence, Windows network monitor, and local HTTP/WS bridge for VortexDL."
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+tower-http = { version = "0.6", features = ["cors"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }
+vortex-core = { path = "../vortex-core" }
+
+[dev-dependencies]
+hex = "0.4"
+sha2 = "0.10"
+tempfile = "3"

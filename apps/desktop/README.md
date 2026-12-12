@@ -1,30 +1,26 @@
-# VortexDL Desktop (`apps/desktop` — Phase 2)
+# VortexDL Desktop (`apps/desktop`)
 
-Thư mục này chứa thiết kế và hợp đồng tích hợp cho ứng dụng desktop **Tauri v2 + React + TypeScript** trên Windows (và đa nền tảng), kết nối trực tiếp với `crates/vortex-core`.
+Ứng dụng desktop **Tauri v2 + React + TypeScript** trên Windows (và đa nền tảng), kết nối trực tiếp với `vortex-core` và `vortex-service`.
 
----
+## Tính năng đã triển khai (Phase 2)
+- **Backend (`src-tauri`):** Nhúng `DownloadManager` + SQLite WAL (`vortexdl.db`), OS Network Monitor (tự đánh thức tác vụ `WaitingForNetwork` ngay khi mạng hồi phục), Local HTTP/WebSocket Bridge (`127.0.0.1:17171`), System Tray (`Show`, `Resume All`, `Pause All`, `Quit`), đóng cửa sổ thu gọn xuống Tray.
+- **Giao diện (`src/`):** Theme Dark/Light, lọc theo danh mục MIME-first, tìm kiếm, **Bản đồ phân mảnh động (Segment Map)** theo thời gian thực, Popup thêm tải mới kèm probe thông tin file, tải hàng loạt Wildcard (`[01..20]`), gia hạn link hết hạn (`Refresh Address`), và danh sách Media bắt được từ Extension MV3.
 
-## Kiến trúc tích hợp Tauri v2
+## Chạy thử & Build
 
-1. **Rust Backend (`src-tauri`):**
-   - Nhúng trực tiếp `vortex-core` (`HttpEngine`, `ResiliencePolicy`, `SpeedLimiter`, `CategoryRules`).
-   - Khởi chạy **Local Authenticated Bridge** (`127.0.0.1:17171`) để nhận link & cookie từ `extensions/browser-mv3`.
-   - Khởi chạy **OS Network Monitor** (Windows NetworkListManager / NLA) để đánh thức tức thì các tác vụ đang ở `WaitingForNetwork` khi Wi-Fi/Ethernet/VPN có lại.
-   - Lưu danh sách tác vụ, lịch sử và queue vào **SQLite (WAL mode)** kết hợp `.vortex.json` checkpoint nguyên tử.
+```powershell
+cd apps/desktop
+npm install
+npm run build
+cd src-tauri
+cargo run
+```
 
-2. **Tauri Commands (Frontend -> Rust):**
-   - `add_download(url, dest, connections, headers, auto_start)` -> trả về `task_id`
-   - `pause_download(task_id)` / `resume_download(task_id)`
-   - `refresh_download_url(task_id, new_url, new_headers)` (dành cho trạng thái `NeedsRefresh`)
-   - `list_downloads(filter_category)`
-   - `set_global_speed_limit(kbps)`
-   - `inspect_url(url, headers)`
-
-3. **Tauri Events (Rust -> Frontend):**
-   - Phát trực tiếp `vortex_core::DownloadEvent` (`state_changed`, `progress`, `rate_limit_scaled_down`, `resumed_from_checkpoint`) xuống React store để vẽ bảng phân khúc segment theo thời gian thực.
-
-4. **Các cửa sổ giao diện (IDM-style Windows UX):**
-   - **Main Window:** Danh sách tải + cây danh mục (`CategoryRules`) + hàng đợi & lịch biểu + biểu đồ từng kết nối.
-   - **New Download Popup:** Bật lên ngay khi trình duyệt/clipboard bắt được file (hỗ trợ Silent Mode).
-   - **Download Progress Dialog:** Cửa sổ tiến trình gọn nhẹ kiểu IDM cho từng file đang tải.
-   - **Drop Zone & System Tray:** Kéo thả link trực tiếp + thanh tiến trình trên Taskbar.
+Hoặc chạy chế độ dev nóng (Vite + Tauri):
+```powershell
+cd apps/desktop
+npm run dev
+# Terminal khác:
+cd apps/desktop/src-tauri
+cargo run
+```

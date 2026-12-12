@@ -1,0 +1,144 @@
+use crate::manager::{DownloadManager, ServiceError};
+use crate::models::{
+    AddDownloadInput, BridgeStatus, CapturedMediaBatch, CapturedMediaItem, ManagerEvent,
+    RefreshUrlInput, TaskRecord,
+};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::routing::{get, patch};
+use axum::{Json, Router};
+use serde_json::json;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tower_http::cors::{Any, CorsLayer};
+
+pub struct BridgeHandle {
+    pub local_addr: SocketAddr,
+    pub join_handle: JoinHandle<()>,
+}
+
+/// Starts the Local HTTP + WebSocket Bridge bound strictly to `127.0.0.1:<port>`.
+pub async fn start_bridge(
+    manager: Arc<DownloadManager>,
+    port: u16,
+    shutdown: CancellationToken,
+) -> Result<BridgeHandle, ServiceError> {
+    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+    let local_addr = listener.local_addr()?;
+    manager.set_bridge_status(true, local_addr.port());
+
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    let app = Router::new()
+        .route("/api/v1/health", get(health_handler))
+        .route("/api/v1/downloads", get(list_downloads_handler).post(add_download_handler))
+        .route("/api/v1/downloads/{id}/url", patch(refresh_url_handler))
+        .route(
+            "/api/v1/media/captured",
+            get(list_media_handler).post(record_media_handler),
+        )
+        .route("/api/v1/events", get(ws_events_handler))
+        .layer(cors)
+        .with_state(manager.clone());
+
+    let mgr_exit = manager.clone();
+    let handle = tokio::spawn(async move {
+        let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+            shutdown.cancelled().await;
+        });
+        if let Err(err) = server.await {
+            tracing::error!("local bridge stopped with error: {err}");
+        }
+        mgr_exit.set_bridge_status(false, local_addr.port());
+    });
+
+    Ok(BridgeHandle {
+        local_addr,
+        join_handle: handle,
+    })
+}
+
+async fn health_handler(State(mgr): State<Arc<DownloadManager>>) -> Json<BridgeStatus> {
+    Json(mgr.bridge_status())
+}
+
+async fn list_downloads_handler(State(mgr): State<Arc<DownloadManager>>) -> Json<Vec<TaskRecord>> {
+    Json(mgr.list_tasks())
+}
+
+async fn add_download_handler(
+    State(mgr): State<Arc<DownloadManager>>,
+    Json(input): Json<AddDownloadInput>,
+) -> impl IntoResponse {
+    if !input.auto_start && !input.create_paused {
+        mgr.emit_event(ManagerEvent::IncomingBridgePrompt { input });
+        return (
+            StatusCode::ACCEPTED,
+            Json(json!({ "status": "prompted" })),
+        )
+            .into_response();
+    }
+
+    match mgr.add_download(input).await {
+        Ok(task) => (StatusCode::CREATED, Json(task)).into_response(),
+        Err(err) => map_service_error(err).into_response(),
+    }
+}
+
+async fn refresh_url_handler(
+    State(mgr): State<Arc<DownloadManager>>,
+    Path(id): Path<String>,
+    Json(input): Json<RefreshUrlInput>,
+) -> impl IntoResponse {
+    match mgr.refresh_url(&id, input).await {
+        Ok(task) => (StatusCode::OK, Json(task)).into_response(),
+        Err(err) => map_service_error(err).into_response(),
+    }
+}
+
+async fn list_media_handler(State(mgr): State<Arc<DownloadManager>>) -> Json<Vec<CapturedMediaItem>> {
+    Json(mgr.list_captured_media())
+}
+
+async fn record_media_handler(
+    State(mgr): State<Arc<DownloadManager>>,
+    Json(batch): Json<CapturedMediaBatch>,
+) -> StatusCode {
+    mgr.record_captured_media_batch(batch);
+    StatusCode::NO_CONTENT
+}
+
+async fn ws_events_handler(
+    ws: WebSocketUpgrade,
+    State(mgr): State<Arc<DownloadManager>>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws(socket, mgr))
+}
+
+async fn handle_ws(mut socket: WebSocket, mgr: Arc<DownloadManager>) {
+    let mut rx = mgr.subscribe();
+    while let Ok(ev) = rx.recv().await {
+        if let Ok(text) = serde_json::to_string(&ev) {
+            if socket.send(Message::Text(text.into())).await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+fn map_service_error(err: ServiceError) -> (StatusCode, Json<serde_json::Value>) {
+    let status = match &err {
+        ServiceError::NotFound(_) => StatusCode::NOT_FOUND,
+        ServiceError::InvalidInput(_) => StatusCode::BAD_REQUEST,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, Json(json!({ "error": err.to_string() })))
+}

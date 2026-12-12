@@ -1,8 +1,6 @@
-// VortexDL Companion — MV3 Service Worker Scaffold
-// Architectural notes:
-// - Uses `chrome.storage.session` (learned from cat-catch) so captured per-tab media streams
-//   survive MV3 Service Worker suspension (~5 min idle timeout).
-// - Communicates with VortexDL Desktop via authenticated localhost bridge (AB-DM / Gopeed pattern).
+// VortexDL Companion — MV3 Service Worker
+// Uses `chrome.storage.session` so captured per-tab media survives Service Worker sleep,
+// and syncs captured streams / downloads / Refresh Address with VortexDL Desktop (127.0.0.1:17171).
 
 const BRIDGE_BASE = "http://127.0.0.1:17171/api/v1";
 const SESSION_KEY = "vortex_captured_media_by_tab";
@@ -17,7 +15,6 @@ const MEDIA_MIME_PREFIXES = [
   "application/dash+xml",
 ];
 
-// In-memory request header cache keyed by requestId (best-effort within worker wake window).
 const recentRequestHeaders = new Map();
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -62,12 +59,23 @@ chrome.webRequest.onHeadersReceived.addListener(
     if (!isMedia) return;
 
     const reqHeaders = recentRequestHeaders.get(details.requestId) || {};
-    await recordTabMedia(details.tabId, {
+    let tabInfo = null;
+    try {
+      tabInfo = await chrome.tabs.get(details.tabId);
+    } catch {
+      // Tab may already be closed.
+    }
+
+    const entry = {
       url: details.url,
       mime: mime || "application/octet-stream",
       headers: reqHeaders,
+      page_url: tabInfo?.url || null,
+      page_title: tabInfo?.title || null,
       detectedAt: Date.now(),
-    });
+    };
+    await recordTabMedia(details.tabId, entry);
+    void pushMediaToDesktop(details.tabId, entry);
   },
   { urls: ["<all_urls>"] },
   ["responseHeaders"]
@@ -92,7 +100,6 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   });
 });
 
-// Intercept standard browser downloads when VortexDL desktop bridge is healthy.
 chrome.downloads.onCreated.addListener(async (item) => {
   const url = item.finalUrl || item.url;
   if (!url || !/^https?:\/\//i.test(url)) return;
@@ -110,9 +117,36 @@ chrome.downloads.onCreated.addListener(async (item) => {
     try {
       await chrome.downloads.cancel(item.id);
     } catch {
-      // Download may already be complete; ignore safely.
+      // Ignore if browser already completed tiny file.
     }
   }
+});
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  (async () => {
+    if (msg?.type === "vortex_get_tab_media") {
+      const map = await loadSessionMap();
+      sendResponse({ ok: true, streams: map[String(msg.tabId)] || [] });
+      return;
+    }
+    if (msg?.type === "vortex_download_media") {
+      const ok = await handoffToDesktop({
+        url: msg.url,
+        referer: msg.referer,
+        extraHeaders: msg.headers || {},
+        autoStart: true,
+      });
+      sendResponse({ ok });
+      return;
+    }
+    if (msg?.type === "vortex_refresh_url") {
+      const ok = await refreshExpiredTask(msg.taskId, msg.freshUrl, msg.referer);
+      sendResponse({ ok });
+      return;
+    }
+    sendResponse({ ok: false });
+  })();
+  return true;
 });
 
 async function loadSessionMap() {
@@ -129,6 +163,30 @@ async function recordTabMedia(tabId, entry) {
   map[key] = list.slice(0, MAX_STREAMS_PER_TAB);
   await chrome.storage.session.set({ [SESSION_KEY]: map });
   await chrome.action.setBadgeText({ tabId, text: String(map[key].length) });
+}
+
+async function pushMediaToDesktop(tabId, entry) {
+  try {
+    await fetch(`${BRIDGE_BASE}/media/captured`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        tab_id: tabId,
+        page_url: entry.page_url,
+        page_title: entry.page_title,
+        streams: [
+          {
+            url: entry.url,
+            mime: entry.mime,
+            headers: entry.headers || {},
+            detected_at: entry.detectedAt,
+          },
+        ],
+      }),
+    });
+  } catch {
+    // Desktop may not be running; local session cache still keeps the stream.
+  }
 }
 
 async function collectCookiesHeader(targetUrl) {
@@ -173,17 +231,20 @@ async function handoffToDesktop({ url, referer, filename, autoStart, extraHeader
   }
 }
 
-// Phase 3: Refresh Address helper called when desktop asks to re-acquire an expired CDN URL.
 export async function refreshExpiredTask(taskId, freshUrl, referer) {
-  const cookieHeader = await collectCookiesHeader(freshUrl);
-  const headers = {};
-  if (referer) headers.Referer = referer;
-  if (cookieHeader) headers.Cookie = cookieHeader;
+  try {
+    const cookieHeader = await collectCookiesHeader(freshUrl);
+    const headers = {};
+    if (referer) headers.Referer = referer;
+    if (cookieHeader) headers.Cookie = cookieHeader;
 
-  const res = await fetch(`${BRIDGE_BASE}/downloads/${encodeURIComponent(taskId)}/url`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ url: freshUrl, headers }),
-  });
-  return res.ok;
+    const res = await fetch(`${BRIDGE_BASE}/downloads/${encodeURIComponent(taskId)}/url`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: freshUrl, headers, auto_resume: true }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }

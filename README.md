@@ -45,17 +45,16 @@ Nhiều trình tải hiện đại (trong đó có `swiftdl`) sập hoàn toàn 
 
 ```text
 vortexdl/
-├── Cargo.toml                         # Rust workspace (vortex-core, vortex-cli)
+├── Cargo.toml                         # Rust workspace (vortex-core, vortex-service, vortex-cli)
 ├── LICENSE                            # MIT License
 ├── crates/
 │   ├── vortex-core/                   # Engine tải lõi, resilience, segment table, checkpointing
-│   │   ├── src/
-│   │   └── tests/resilience_integration.rs
-│   └── vortex-cli/                    # CLI kiểm thử & sử dụng trực tiếp (`inspect`, `download`)
+│   ├── vortex-service/                # SQLite WAL, DownloadManager, OS Network Monitor, Local Bridge
+│   └── vortex-cli/                    # CLI & headless daemon (`inspect`, `download`, `daemon`)
 ├── apps/
-│   └── desktop/                       # Khung kế hoạch & hợp đồng IPC cho Tauri v2 + React/TS (Phase 2)
+│   └── desktop/                       # Ứng dụng Desktop Tauri v2 + React/TypeScript (Phase 2)
 ├── extensions/
-│   └── browser-mv3/                   # Extension Manifest V3 (sniffer + interceptor + local bridge)
+│   └── browser-mv3/                   # Extension Manifest V3 (sniffer + popup UI + Refresh Bridge)
 └── docs/
     ├── research/
     │   ├── OSS_TEARDOWN_MATRIX.md     # Mổ xẻ 9 dự án OSS (điểm mạnh học hỏi & điểm yếu cần tránh)
@@ -68,24 +67,33 @@ vortexdl/
 
 ---
 
-## Quickstart (Phase 1: Core Engine & CLI)
+## Quickstart
 
-Yêu cầu: Rust toolchain (`rustc` / `cargo`).
+### 1. Chạy ứng dụng Desktop (Tauri v2 + React)
 
-Chạy toàn bộ unit tests & integration tests (kiểm chứng rớt mạng giữa chừng, work-stealing, link 403 hết hạn, rate limit 429, cold-restart checkpoint):
+```powershell
+cd apps/desktop
+npm install
+npm run build
+cd src-tauri
+cargo run
+```
+
+Desktop App sẽ tự khởi chạy SQLite WAL, OS Network Monitor (đánh thức tức thì khi có mạng lại), System Tray, và Local Bridge tại `http://127.0.0.1:17171`.
+
+### 2. Cài Extension trình duyệt MV3 (Chrome / Edge / Brave)
+
+1. Mở `chrome://extensions` (hoặc `edge://extensions`) và bật **Developer mode**.
+2. Chọn **Load unpacked** -> trỏ tới thư mục `extensions/browser-mv3`.
+
+### 3. CLI & Kiểm thử
 
 ```powershell
 cargo test --workspace
-```
-
-*(Nếu chạy trong môi trường có local proxy trên Windows, đảm bảo `127.0.0.1` nằm trong `NO_PROXY` khi chạy integration test mock server).*
-
-Build và thử CLI:
-
-```powershell
 cargo run -p vortex-cli -- --help
 cargo run -p vortex-cli -- inspect https://speed.hetzner.de/100MB.bin
 cargo run -p vortex-cli -- download https://speed.hetzner.de/100MB.bin -o ./100MB.bin -c 8
+cargo run -p vortex-cli -- daemon --port 17171
 ```
 
 ---

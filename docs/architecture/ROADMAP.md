@@ -4,7 +4,7 @@ Mỗi phase có tiêu chí **"Done when"** rõ ràng để có thể sử dụng
 
 ---
 
-## Phase 1: Research, Architecture & Resilient Core Engine (Hiện tại)
+## Phase 1: Research, Architecture & Resilient Core Engine (Hoàn thành)
 - **Mục tiêu:** Xây dựng nền móng vững chắc nhất cho lõi tải HTTP/HTTPS và bộ kiểm thử mô phỏng mạng thực tế.
 - **Hạng mục:**
   - Phân tích pháp y SwiftDL + ma trận 9 dự án OSS.
@@ -16,17 +16,13 @@ Mỗi phase có tiêu chí **"Done when"** rõ ràng để có thể sử dụng
 
 ---
 
-## Phase 2: Tauri v2 Desktop App (Windows Experience) & SQLite WAL
+## Phase 2: Tauri v2 Desktop App (Windows Experience) & SQLite WAL (Hoàn thành nền tảng cốt lõi)
 - **Mục tiêu:** Đạt trải nghiệm Windows mượt mà kiểu IDM thay thế hoàn toàn app desktop của SwiftDL.
-- **Hạng mục:**
-  - Nâng cấp lưu trữ danh sách tải sang SQLite (WAL mode) kết hợp atomic checkpoint.
-  - Dựng `apps/desktop` với Tauri v2 + React/TypeScript:
-    - Cửa sổ chính (danh sách tải, thanh lọc theo `CategoryRules`, bảng hiển thị từng segment thời gian thực).
-    - **IDM-style Download Progress Dialog** & **New Download Popup** (bắt link tức thì hoặc Silent Mode).
-    - **System Tray**, **Drop Zone** nổi trên desktop, thanh tiến trình trên Windows Taskbar.
-    - Trình theo dõi sự kiện mạng Windows (`OS Network Change Monitor`) đánh thức tác vụ `WaitingForNetwork` ngay lập tức (0ms trễ) khi Wi-Fi/VPN vừa lên lại.
-  - Local HTTP/WebSocket Bridge chạy nền ở `127.0.0.1:17171`.
-- **Done when:** Bộ cài Windows gọn nhẹ (< 10 MB), bắt được link từ Clipboard/UI, hiển thị tiến trình từng kết nối và tự tải tiếp ngay lập tức khi tắt/bật lại Wi-Fi.
+- **Hạng mục đã hoàn thiện:**
+  - `crates/vortex-service`: SQLite WAL (`rusqlite` bundled), `DownloadManager` đa hàng đợi, `batch.rs` mở rộng wildcard, OS Network Monitor (`network_wakeup` 0ms khi có mạng lại), và Local HTTP/WS Bridge (`axum` trên `127.0.0.1:17171`).
+  - `apps/desktop`: Tauri v2 + React/TypeScript với danh sách tải, lọc danh mục, bản đồ phân mảnh động Segment Map, popup thêm URL/Batch/Refresh/Settings, System Tray, close-to-tray.
+  - `extensions/browser-mv3`: Popup UI hoàn chỉnh hiển thị trạng thái bridge, media trên tab và gia hạn link `NeedsRefresh`.
+- **Mở rộng tiếp theo (Phase 2.5/3):** Drop Zone nổi trên desktop, thanh tiến trình Windows Taskbar, và floating button trên trình phát video web.
 
 ---
 

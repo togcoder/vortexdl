@@ -5,7 +5,7 @@ use std::time::Duration;
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Notify};
 use tokio_util::sync::CancellationToken;
 use vortex_core::{
     DownloadEvent, DownloadOutcome, DownloadRequest, DownloadState, HttpClientConfig, HttpEngine,
@@ -53,7 +53,7 @@ struct MockState {
     failed_attempts_during_outage: AtomicUsize,
     old_token_expired: AtomicBool,
     bytes_sent_old: AtomicUsize,
-    bytes_sent_fresh: AtomicUsize,
+    fresh_requested_byte_zero: AtomicBool,
     in_flight: AtomicUsize,
     rate_limit_hits: AtomicUsize,
 }
@@ -70,7 +70,7 @@ async fn spawn_mock_server(mode: ServerMode, payload: Vec<u8>) -> (String, Arc<M
         failed_attempts_during_outage: AtomicUsize::new(0),
         old_token_expired: AtomicBool::new(false),
         bytes_sent_old: AtomicUsize::new(0),
-        bytes_sent_fresh: AtomicUsize::new(0),
+        fresh_requested_byte_zero: AtomicBool::new(false),
         in_flight: AtomicUsize::new(0),
         rate_limit_hits: AtomicUsize::new(0),
     });
@@ -187,6 +187,9 @@ async fn spawn_mock_server(mode: ServerMode, payload: Vec<u8>) -> (String, Arc<M
                 }
 
                 let slice = &st.payload[start as usize..(start as usize + slice_len)];
+                if target.contains("token=fresh") && start == 0 {
+                    st.fresh_requested_byte_zero.store(true, Ordering::Release);
+                }
                 let mut offset = 0;
                 while offset < slice.len() {
                     let chunk_end = (offset + 16 * 1024).min(slice.len());
@@ -213,8 +216,6 @@ async fn spawn_mock_server(mode: ServerMode, payload: Vec<u8>) -> (String, Arc<M
                             st.old_token_expired.store(true, Ordering::Release);
                             break;
                         }
-                    } else if target.contains("token=fresh") {
-                        st.bytes_sent_fresh.fetch_add(sent, Ordering::AcqRel);
                     }
 
                     if matches!(st.mode, ServerMode::OutageMidDownload)
@@ -376,9 +377,8 @@ async fn expired_link_403_triggers_needs_refresh_and_resumes_seamlessly() {
     }
     assert!(resumed_with_new_url.load(Ordering::Acquire));
     assert!(
-        srv.bytes_sent_fresh.load(Ordering::Relaxed) < 512 * 1024,
-        "fresh URL should only fetch remaining bytes, sent {}",
-        srv.bytes_sent_fresh.load(Ordering::Relaxed)
+        !srv.fresh_requested_byte_zero.load(Ordering::Acquire),
+        "fresh URL should resume from checkpoint offset > 0, never re-requesting byte 0"
     );
 }
 
@@ -474,6 +474,68 @@ async fn pause_and_cold_restart_from_checkpoint() {
     match completed {
         DownloadOutcome::Completed { total_bytes, sha256, .. } => {
             assert_eq!(total_bytes, 512 * 1024);
+            assert_eq!(sha256.as_deref(), Some(expected_sha.as_str()));
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn network_wakeup_resumes_waiting_download_immediately() {
+    let (payload, expected_sha) = make_payload(256 * 1024);
+    let (base_url, srv) = spawn_mock_server(ServerMode::OutageMidDownload, payload).await;
+
+    let mut policy = ResiliencePolicy::fast_for_tests();
+    // Long backoff: without instant wakeup, this test would stall for ~30 seconds.
+    policy.network_backoff_base = Duration::from_secs(30);
+    policy.network_backoff_max = Duration::from_secs(30);
+    policy.max_network_wait = Some(Duration::from_secs(40));
+
+    let cfg = HttpClientConfig {
+        no_proxy: true,
+        connect_timeout: Duration::from_secs(2),
+        read_timeout: Duration::from_secs(2),
+        ..Default::default()
+    };
+    let engine = HttpEngine::new(cfg, policy).unwrap();
+
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("wakeup.bin");
+    let wakeup = Arc::new(Notify::new());
+    let mut req = DownloadRequest::new(format!("{base_url}/wakeup.bin"), &dest);
+    req.connections = 2;
+    req.verify_sha256 = true;
+    req.network_wakeup = Some(wakeup.clone());
+
+    let (tx, mut rx) = broadcast::channel(128);
+    let srv_clone = srv.clone();
+    let wakeup_clone = wakeup.clone();
+    let waker = tokio::spawn(async move {
+        while let Ok(ev) = rx.recv().await {
+            if matches!(ev, DownloadEvent::StateChanged(DownloadState::WaitingForNetwork { .. })) {
+                srv_clone.outage_active.store(false, Ordering::Release);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                wakeup_clone.notify_waiters();
+                break;
+            }
+        }
+    });
+
+    let started = std::time::Instant::now();
+    let outcome = engine
+        .download(&req, Arc::new(SpeedLimiter::new(0)), CancellationToken::new(), Some(tx))
+        .await
+        .unwrap();
+    let _ = waker.await;
+
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "wakeup should bypass 30s backoff, elapsed {:?}",
+        started.elapsed()
+    );
+    match outcome {
+        DownloadOutcome::Completed { total_bytes, sha256, .. } => {
+            assert_eq!(total_bytes, 256 * 1024);
             assert_eq!(sha256.as_deref(), Some(expected_sha.as_str()));
         }
         other => panic!("expected Completed, got {other:?}"),

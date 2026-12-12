@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Notify};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -71,6 +71,8 @@ pub struct DownloadRequest {
     pub restart: bool,
     pub overwrite: bool,
     pub verify_sha256: bool,
+    /// Optional instant wakeup signal triggered when OS connectivity comes back online.
+    pub network_wakeup: Option<Arc<Notify>>,
 }
 
 impl DownloadRequest {
@@ -84,6 +86,7 @@ impl DownloadRequest {
             restart: false,
             overwrite: true,
             verify_sha256: false,
+            network_wakeup: None,
         }
     }
 }
@@ -128,7 +131,7 @@ impl HttpEngine {
         cancel: &CancellationToken,
         events: Option<&broadcast::Sender<DownloadEvent>>,
     ) -> Result<RemoteFile, VortexError> {
-        match self.probe_internal(url, headers, cancel, events).await? {
+        match self.probe_internal(url, headers, cancel, None, events).await? {
             ProbeOutcome::Ready(remote) => Ok(remote),
             ProbeOutcome::NeedsRefresh { status, reason } => Err(VortexError::FatalHttp {
                 status,
@@ -142,6 +145,7 @@ impl HttpEngine {
         url: &str,
         headers: &HeaderMap,
         cancel: &CancellationToken,
+        wakeup: Option<&Arc<Notify>>,
         events: Option<&broadcast::Sender<DownloadEvent>>,
     ) -> Result<ProbeOutcome, VortexError> {
         emit(events, DownloadEvent::StateChanged(DownloadState::Probing));
@@ -179,7 +183,7 @@ impl HttpEngine {
                                 attempt: net_attempts,
                             }),
                         );
-                        if sleep_or_cancel(backoff, cancel).await {
+                        if sleep_or_cancel_or_wakeup(backoff, cancel, wakeup).await {
                             return Err(VortexError::Network("cancelled while waiting for network".into()));
                         }
                     }
@@ -219,7 +223,10 @@ impl HttpEngine {
         let started = Instant::now();
         let events_ref = events.as_ref();
 
-        let remote = match self.probe_internal(&req.url, &req.headers, &cancel, events_ref).await? {
+        let remote = match self
+            .probe_internal(&req.url, &req.headers, &cancel, req.network_wakeup.as_ref(), events_ref)
+            .await?
+        {
             ProbeOutcome::Ready(r) => r,
             ProbeOutcome::NeedsRefresh { status, reason } => {
                 emit(
@@ -364,6 +371,7 @@ impl HttpEngine {
             network_attempts: AtomicU32::new(0),
             server_attempts: AtomicU32::new(0),
             in_outage: AtomicBool::new(false),
+            network_wakeup: req.network_wakeup.clone(),
         });
 
         emit(events_ref, DownloadEvent::StateChanged(DownloadState::Downloading));
@@ -575,7 +583,7 @@ impl HttpEngine {
                             attempt: net_attempts,
                         }),
                     );
-                    if sleep_or_cancel(backoff, &cancel).await {
+                    if sleep_or_cancel_or_wakeup(backoff, &cancel, req.network_wakeup.as_ref()).await {
                         emit(events_ref, DownloadEvent::StateChanged(DownloadState::Paused));
                         return Ok(DownloadOutcome::Paused {
                             downloaded_bytes: 0,
@@ -693,7 +701,7 @@ impl HttpEngine {
                         attempt: net_attempts,
                     }),
                 );
-                if sleep_or_cancel(backoff, &cancel).await {
+                if sleep_or_cancel_or_wakeup(backoff, &cancel, req.network_wakeup.as_ref()).await {
                     return Ok(DownloadOutcome::Paused {
                         downloaded_bytes: written,
                         total_bytes: remote.identity.size,
@@ -755,6 +763,7 @@ struct SharedTransfer {
     network_attempts: AtomicU32,
     server_attempts: AtomicU32,
     in_outage: AtomicBool,
+    network_wakeup: Option<Arc<Notify>>,
 }
 
 impl SharedTransfer {
@@ -954,7 +963,7 @@ async fn handle_transient_backoff(shared: &SharedTransfer, reason: &str) -> bool
             attempt,
         }),
     );
-    !sleep_or_cancel(backoff, &shared.abort_token).await
+    !sleep_or_cancel_or_wakeup(backoff, &shared.abort_token, shared.network_wakeup.as_ref()).await
 }
 
 struct LiveTransferGuard<'a>(&'a AtomicUsize);
@@ -1208,6 +1217,23 @@ async fn sleep_or_cancel(dur: Duration, cancel: &CancellationToken) -> bool {
     tokio::select! {
         _ = cancel.cancelled() => true,
         _ = tokio::time::sleep(dur) => false,
+    }
+}
+
+async fn sleep_or_cancel_or_wakeup(
+    dur: Duration,
+    cancel: &CancellationToken,
+    wakeup: Option<&Arc<Notify>>,
+) -> bool {
+    match wakeup {
+        Some(notify) => {
+            tokio::select! {
+                _ = cancel.cancelled() => true,
+                _ = notify.notified() => false,
+                _ = tokio::time::sleep(dur) => false,
+            }
+        }
+        None => sleep_or_cancel(dur, cancel).await,
     }
 }
 

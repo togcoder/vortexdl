@@ -20,6 +20,7 @@
     "type": "module"
   },
   "action": {
-    "default_title": "VortexDL Companion — Captured Media & Downloads"
+    "default_title": "VortexDL Companion — Media & Refresh Bridge",
+    "default_popup": "popup.html"
   }
 }
