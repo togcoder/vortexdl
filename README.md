@@ -69,26 +69,46 @@ vortexdl/
 
 ## Quickstart
 
-### 1. Chạy ứng dụng Desktop (Tauri v2 + React)
+### 1. Build & cài ứng dụng Desktop (khuyên dùng — 1 click mỗi ngày)
 
 ```powershell
-cd apps/desktop
-npm install
-npm run build
-cd src-tauri
-cargo run
+# Build frontend + app release (tự bật feature custom-protocol để UI nhúng thẳng vào .exe)
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1
+
+# Cài cho user hiện tại: copy vào %LOCALAPPDATA%\Programs\VortexDL,
+# tạo shortcut Desktop + Start Menu, đăng ký mục "Apps & features" để gỡ cài đặt
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1
+
+# (tuỳ chọn) tự khởi động cùng Windows
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -StartWithWindows
 ```
 
-Desktop App sẽ tự khởi chạy SQLite WAL, OS Network Monitor (đánh thức tức thì khi có mạng lại), System Tray, và Local Bridge tại `http://127.0.0.1:17171`.
+Sau đó mở **VortexDL** từ shortcut. Gỡ cài đặt bằng `Apps & features` hoặc:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\uninstall.ps1            # giữ dữ liệu tải
+powershell -ExecutionPolicy Bypass -File scripts\uninstall.ps1 -PurgeData  # xoá luôn DB/cache
+```
+
+> ⚠️ **Đừng chạy `cargo run` trong `src-tauri` để mở app.** Profile debug của Tauri trỏ webview vào
+> Vite dev server (`http://localhost:1420`); nếu Vite không chạy bạn sẽ chỉ thấy trang
+> `ERR_CONNECTION_REFUSED`. Muốn dev có hot-reload thì dùng `scripts\dev.ps1`.
+
+Desktop App tự khởi chạy SQLite WAL, OS Network Monitor (đánh thức tức thì khi có mạng lại),
+System Tray, và Local Bridge tại `http://127.0.0.1:17171`.
 
 ### 2. Cài Extension trình duyệt MV3 (Chrome / Edge / Brave)
 
 1. Mở `chrome://extensions` (hoặc `edge://extensions`) và bật **Developer mode**.
 2. Chọn **Load unpacked** -> trỏ tới thư mục `extensions/browser-mv3`.
 
-### 3. CLI & Kiểm thử
+### 3. Dev mode (hot reload) & CLI
 
 ```powershell
+# Vite dev server + Tauri app (HMR), tự chờ dev server sẵn sàng
+powershell -ExecutionPolicy Bypass -File scripts\dev.ps1
+
+# CLI & kiểm thử
 cargo test --workspace
 cargo run -p vortex-cli -- --help
 cargo run -p vortex-cli -- inspect https://speed.hetzner.de/100MB.bin

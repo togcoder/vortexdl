@@ -8,19 +8,27 @@
 
 ## Chạy thử & Build
 
+Từ thư mục gốc repo:
+
+```powershell
+# Build release + cài đặt (shortcut Desktop/Start Menu) — cách dùng hằng ngày
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1
+
+# Dev nóng (Vite + Tauri, HMR)
+powershell -ExecutionPolicy Bypass -File scripts\dev.ps1
+```
+
+Build thủ công tương đương:
+
 ```powershell
 cd apps/desktop
 npm install
 npm run build
 cd src-tauri
-cargo run
+cargo build --release --features custom-protocol
 ```
 
-Hoặc chạy chế độ dev nóng (Vite + Tauri):
-```powershell
-cd apps/desktop
-npm run dev
-# Terminal khác:
-cd apps/desktop/src-tauri
-cargo run
-```
+> Bắt buộc có `--features custom-protocol` cho bản chạy thật: thiếu feature này Tauri coi là
+> dev build, webview sẽ điều hướng tới `devUrl` (`http://localhost:1420`) thay vì nạp UI đã nhúng
+> trong `.exe` — đó chính là lỗi `ERR_CONNECTION_REFUSED` khi mở bản debug.

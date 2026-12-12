@@ -7,6 +7,13 @@ edition = "2021"
 license = "MIT"
 description = "VortexDL Desktop App (Tauri v2 + React)"
 
+[features]
+default = []
+# Required for production builds: makes Tauri embed `../dist` and serve it from
+# the `tauri://localhost` protocol instead of navigating to the Vite dev server.
+# `tauri build` / our `scripts/build.ps1` enables it via `--features custom-protocol`.
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
