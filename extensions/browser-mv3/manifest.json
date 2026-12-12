@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "VortexDL Companion",
+  "version": "0.1.0",
+  "description": "IDM-style download interceptor, MV3 HLS/DASH media sniffer, and one-click Refresh Address bridge for VortexDL.",
+  "permissions": [
+    "downloads",
+    "webRequest",
+    "declarativeNetRequest",
+    "cookies",
+    "contextMenus",
+    "storage",
+    "tabs"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "VortexDL Companion — Captured Media & Downloads"
+  }
+}

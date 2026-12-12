@@ -1,0 +1,6 @@
+[workspace]
+members = [
+    "crates/vortex-core",
+    "crates/vortex-cli",
+]
+resolver = "2"

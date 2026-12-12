@@ -1,0 +1,20 @@
+# Rust / Cargo
+/target
+Cargo.lock
+
+# Node / Frontend / Tauri
+node_modules/
+dist/
+apps/desktop/src-tauri/target/
+
+# Download artifacts & temp checkpoints
+*.part
+*.vortex.json
+*.vortex.json.tmp
+
+# Environment & OS
+.env
+.env.*
+.DS_Store
+Thumbs.db
+*.log

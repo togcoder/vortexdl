@@ -1,0 +1,99 @@
+# VortexDL
+
+Trình quản lý tải xuống mã nguồn mở thế hệ mới (Rust Core + Tauri v2 + Browser Extension MV3), được xây dựng để **kế thừa những kiến trúc tốt nhất** từ các dự án OSS hàng đầu và **khắc phục triệt để các điểm yếu chí mạng của SwiftDL** — đặc biệt là khả năng tự động tải tiếp (auto-resume) khi mất mạng giữa chừng, gia hạn link hết hạn (Refresh Address), bắt video/stream kiểu IDM, và hệ sinh thái tiện ích quản lý toàn diện.
+
+---
+
+## Tier-0 Invariant: Tự động khôi phục khi mất kết nối (Bulletproof Auto-Resume)
+
+Nhiều trình tải hiện đại (trong đó có `swiftdl`) sập hoàn toàn khi rớt Wi-Fi, đổi mạng VPN, khởi động lại router, hoặc sleep máy quá ~40 giây vì dùng số lần retry cố định (`MAX_RETRIES = 8` ~ 39.5s) và xem lỗi mất mạng giống hệt lỗi server chết vĩnh viễn.
+
+**VortexDL** tách biệt hoàn toàn giữa **lỗi mạng tạm thời** và **lỗi server / hết hạn link**:
+
+- **`WaitingForNetwork` kiên nhẫn:** Khi mất kết nối giữa chừng hoặc ngay lúc `probe()` ban đầu, tác vụ **không bao giờ tự chết** — chuyển sang `WaitingForNetwork`, giữ nguyên toàn bộ byte đã tải trong `.part` + checkpoint nguyên tử `.vortex.json`, chờ có mạng lại bằng exponential backoff có jitter và tự động tải tiếp ngay từ byte cuối cùng.
+- **`NeedsRefresh` cho link CDN hết hạn (`401` / `403` / `410`):** Dừng sạch các worker, lưu checkpoint tức thì, đối chiếu định danh file theo `size + ETag / Last-Modified` (không khóa cứng chuỗi URL cũ có chữ ký hết hạn) để bạn dán link mới hoặc bấm **Refresh Address** từ trình duyệt và tải tiếp 0% mất mát.
+- **Low-Speed Stall Watchdog:** Phát hiện kết nối nửa mở / bị bóp băng thông nhỏ giọt (trickle stall) — tự ngắt kết nối zombie, trả segment về hàng đợi và mở luồng mới.
+- **Adaptive Concurrency:** Khi gặp `429 Too Many Requests` / `503`, tự đọc header `Retry-After`, giảm số luồng đồng thời đi 50% (tối thiểu 1) rồi phục hồi dần khi ổn định.
+
+---
+
+## 5 Trụ cột tính năng
+
+1. **Core HTTP/HTTPS tốc độ cao & siêu bền bỉ:** Phân mảnh động (Dynamic Work-Stealing), ghi trực tiếp theo offset vào `.part` (zero-merge), hỗ trợ HTTP/2 & HTTP/1.1 tự nhiên, kiểm tra SHA-256, giới hạn băng thông token-bucket, cấu trúc sẵn cho TLS impersonation (`wreq`).
+2. **Bắt video & stream kiểu IDM:** Sniffer `.m3u8` (HLS), `.mpd` (DASH), `.mp4`/`.webm` trong Extension MV3, nút nổi tải video, tích hợp pipeline `yt-dlp` + `ffmpeg` / `N_m3u8DL-RE`.
+3. **Tiện ích quản lý & tải hàng loạt:** Batch wildcard (`[01..50]`), Site/Gallery Grabber, Clipboard Monitor, tự phân loại thư mục thông minh theo **MIME type trước -> đuôi file sau** (sửa lỗi link không đuôi bị xếp vào "Other"), hàng đợi/hẹn giờ/tự tắt máy khi xong.
+4. **Đa giao thức:** Kiến trúc trait `ProtocolHandler` sẵn sàng mở rộng BitTorrent/Magnet (`librqbit`), FTP/SFTP, nhiều mirror song song.
+5. **Trải nghiệm Windows mượt kiểu IDM:** Desktop shell Tauri v2 nhẹ (~vài MB), popup bắt link tức thì, system tray, drop zone, dark/light theme.
+
+---
+
+## So sánh nhanh với các công cụ phổ biến
+
+| Tiêu chí | IDM (Đóng) | SwiftDL | AB-DM | Gopeed | aria2 | **VortexDL (Mục tiêu)** |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| Mã nguồn & License | Đóng | MIT (Rust+Tauri) | Apache-2.0 (Kotlin) | GPL-3.0 (Go+Flutter) | GPL-2.0 (C++) | **MIT (Rust+Tauri)** |
+| Phân mảnh động (Work-stealing) | Có | Có | Có | Có | Có | **Có + Requeue an toàn** |
+| Tự tải tiếp khi mất mạng dài | Tốt | Yếu (~39.5s là chết) | Khá | Khá | Rất tốt (`--max-tries=0`) | **Tier-0 (Vô hạn + Watchdog)** |
+| Refresh Address (403 link hết hạn) | Xuất sắc | Rất yếu (khớp cứng URL) | Có | Hạn chế | Thủ công | **Thiết kế lõi theo ETag/Size** |
+| Bắt Video / HLS / DASH | Xuất sắc | Cơ bản (`yt-dlp`) | Cơ bản | Khá | Không | **MV3 Sniffer + `yt-dlp`/`ffmpeg`** |
+| BitTorrent / Magnet | Không | Không | Không | Có | Có | **Lộ trình Phase 5 (`librqbit`)** |
+| Tiêu thụ RAM / Dung lượng | Rất nhẹ | Rất nhẹ | Trung bình (JVM) | Nhẹ | Cực nhẹ (CLI) | **Rất nhẹ (Native Rust + WebView2)** |
+
+---
+
+## Cấu trúc Repository
+
+```text
+vortexdl/
+├── Cargo.toml                         # Rust workspace (vortex-core, vortex-cli)
+├── LICENSE                            # MIT License
+├── crates/
+│   ├── vortex-core/                   # Engine tải lõi, resilience, segment table, checkpointing
+│   │   ├── src/
+│   │   └── tests/resilience_integration.rs
+│   └── vortex-cli/                    # CLI kiểm thử & sử dụng trực tiếp (`inspect`, `download`)
+├── apps/
+│   └── desktop/                       # Khung kế hoạch & hợp đồng IPC cho Tauri v2 + React/TS (Phase 2)
+├── extensions/
+│   └── browser-mv3/                   # Extension Manifest V3 (sniffer + interceptor + local bridge)
+└── docs/
+    ├── research/
+    │   ├── OSS_TEARDOWN_MATRIX.md     # Mổ xẻ 9 dự án OSS (điểm mạnh học hỏi & điểm yếu cần tránh)
+    │   └── SWIFTDL_FORENSICS.md       # Phân tích tận gốc mã nguồn SwiftDL & nguyên nhân rớt mạng chết tải
+    └── architecture/
+        ├── ARCHITECTURE.md            # Kiến trúc phân lớp & hợp đồng Bridge REST/WS
+        ├── RESILIENCE_SPEC.md         # Đặc tả máy trạng thái Tier-0 Auto-Resume
+        └── ROADMAP.md                 # Lộ trình phát triển 5 giai đoạn
+```
+
+---
+
+## Quickstart (Phase 1: Core Engine & CLI)
+
+Yêu cầu: Rust toolchain (`rustc` / `cargo`).
+
+Chạy toàn bộ unit tests & integration tests (kiểm chứng rớt mạng giữa chừng, work-stealing, link 403 hết hạn, rate limit 429, cold-restart checkpoint):
+
+```powershell
+cargo test --workspace
+```
+
+*(Nếu chạy trong môi trường có local proxy trên Windows, đảm bảo `127.0.0.1` nằm trong `NO_PROXY` khi chạy integration test mock server).*
+
+Build và thử CLI:
+
+```powershell
+cargo run -p vortex-cli -- --help
+cargo run -p vortex-cli -- inspect https://speed.hetzner.de/100MB.bin
+cargo run -p vortex-cli -- download https://speed.hetzner.de/100MB.bin -o ./100MB.bin -c 8
+```
+
+---
+
+## Tài liệu chuyên sâu
+
+- [Ma trận mổ xẻ 9 dự án OSS](docs/research/OSS_TEARDOWN_MATRIX.md)
+- [Phân tích pháp y mã nguồn SwiftDL](docs/research/SWIFTDL_FORENSICS.md)
+- [Kiến trúc hệ thống VortexDL](docs/architecture/ARCHITECTURE.md)
+- [Đặc tả khả năng phục hồi mạng Tier-0](docs/architecture/RESILIENCE_SPEC.md)
+- [Lộ trình phát triển 5 Phase](docs/architecture/ROADMAP.md)
