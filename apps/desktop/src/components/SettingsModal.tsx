@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Download, FolderOpen, RefreshCw, X } from "lucide-react";
-import type { AppSettings } from "../types";
+import type { AppSettings, PostAction } from "../types";
 import { useVideoTools } from "./useVideoTools";
 
 interface SettingsModalProps {
@@ -121,6 +121,36 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
+          <section className="video-tools-section" aria-label="Tiện ích nâng cao">
+            <strong>Tiện ích nâng cao</strong>
+            <label className="checkbox-row"><input type="checkbox" checked={form.clipboard_monitor}
+              onChange={(e) => setForm({ ...form, clipboard_monitor: e.target.checked })} />Theo dõi link trong clipboard</label>
+            <label className="checkbox-row"><input type="checkbox" checked={form.auto_extract}
+              onChange={(e) => setForm({ ...form, auto_extract: e.target.checked })} />Tự giải nén file ZIP sau khi tải xong</label>
+            <label className="checkbox-row"><input type="checkbox" checked={form.notify_on_complete}
+              onChange={(e) => setForm({ ...form, notify_on_complete: e.target.checked })} />Thông báo khi hoàn tất, lỗi hoặc cần gia hạn link</label>
+            <div className="input-row">
+              <div className="field" style={{ flex: 1 }}>
+                <label htmlFor="post-action">Khi xong hàng đợi</label>
+                <select id="post-action" className="select" value={form.post_action}
+                  onChange={(e) => setForm({ ...form, post_action: e.target.value as PostAction })}>
+                  <option value="none">Không thực hiện</option><option value="shutdown">Tắt máy</option>
+                  <option value="sleep">Ngủ</option><option value="hibernate">Ngủ đông</option>
+                </select>
+              </div>
+              <div className="field" style={{ flex: 1 }}>
+                <label htmlFor="post-action-delay">Đếm ngược (giây)</label>
+                <input id="post-action-delay" className="input" type="number" min={0} max={86400}
+                  value={form.post_action_delay_secs} onChange={(e) => setForm({ ...form,
+                    post_action_delay_secs: Math.min(86400, Math.max(0, Number(e.target.value))) })} />
+              </div>
+            </div>
+            {form.post_action !== "none" && <div className="probe-box video-warning">
+              Lưu công việc trước khi để máy tải. Hành động chỉ đếm ngược một lần trong phiên sau khi có file hoàn tất;
+              link cần gia hạn sẽ chặn hành động. Bạn có thể huỷ trên banner. Chế độ mặc định chỉ mô phỏng;
+              bật VORTEXDL_ALLOW_POWER_ACTION=1 khi mở ứng dụng để cho phép thực hiện thật.
+            </div>}
+          </section>
           <section className="video-tools-section" aria-label="Công cụ video">
             <strong>Công cụ video</strong>
             <div className="video-hint">Để trống đường dẫn để tự tìm trong dữ liệu ứng dụng và PATH.</div>

@@ -3,6 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { FolderOpen, X } from "lucide-react";
 import { api } from "../api";
 import type { AddDownloadInput, AppSettings, InspectResult } from "../types";
+import { normalizeExpectedHash, toDatetimeLocal } from "../utils/utilities";
 import { categoryLabel, formatBytes } from "../utils/format";
 
 interface AddDownloadModalProps {
@@ -25,6 +26,9 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
     initialInput?.connections ?? settings.default_connections
   );
   const [verifySha256, setVerifySha256] = useState(initialInput?.verify_sha256 ?? false);
+  const [expectedSha256, setExpectedSha256] = useState(initialInput?.expected_sha256 ?? "");
+  const [scheduledAt, setScheduledAt] = useState(toDatetimeLocal(initialInput?.scheduled_at));
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const [inspecting, setInspecting] = useState(false);
   const [inspectInfo, setInspectInfo] = useState<InspectResult | null>(null);
   const [inspectError, setInspectError] = useState<string | null>(null);
@@ -69,6 +73,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
   const handleSave = async (autoStart: boolean) => {
     if (!url.trim()) return;
     setSubmitting(true);
+    setSubmitError(null);
     try {
       await onSubmit({
         url: url.trim(),
@@ -77,10 +82,13 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
         headers,
         connections,
         verify_sha256: verifySha256,
+        expected_sha256: normalizeExpectedHash(expectedSha256),
+        scheduled_at: scheduledAt ? new Date(scheduledAt).toISOString() : null,
         auto_start: autoStart,
         create_paused: !autoStart,
       });
       onClose();
+    } catch (error) { setSubmitError(String(error));
     } finally {
       setSubmitting(false);
     }
@@ -166,6 +174,21 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
             />
           </div>
 
+          <div className="field">
+            <label htmlFor="scheduled-at">Hẹn giờ bắt đầu (tuỳ chọn)</label>
+            <div className="input-row">
+              <input id="scheduled-at" className="input" type="datetime-local" value={scheduledAt}
+                onChange={(e) => setScheduledAt(e.target.value)} />
+              <button className="btn" type="button" disabled={!scheduledAt} onClick={() => setScheduledAt("")}>Xoá lịch</button>
+            </div>
+            <span className="video-hint">Theo giờ máy tính. Giữ ứng dụng chạy để tự bắt đầu khi đến hẹn.</span>
+          </div>
+          <div className="field">
+            <label htmlFor="expected-sha256">SHA-256 mong đợi (tuỳ chọn)</label>
+            <input id="expected-sha256" className="input hash-input" spellCheck={false} placeholder="64 ký tự hex hoặc sha256:..."
+              value={expectedSha256} onChange={(e) => setExpectedSha256(e.target.value)} />
+          </div>
+          {submitError && <div className="probe-box video-error" role="alert">{submitError}</div>}
           <label className="checkbox-row">
             <input
               type="checkbox"
@@ -191,7 +214,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
             disabled={submitting || !url.trim()}
             onClick={() => handleSave(true)}
           >
-            Tải ngay
+            {scheduledAt ? "Hẹn giờ tải" : "Tải ngay"}
           </button>
         </div>
       </div>

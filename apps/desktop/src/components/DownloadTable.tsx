@@ -7,6 +7,8 @@ import {
   RefreshCw,
   Trash2,
 } from "lucide-react";
+import { HashBadge } from "./HashBadge";
+import { formatSchedule } from "../utils/utilities";
 import type { TaskRecord } from "../types";
 import {
   formatBytes,
@@ -26,6 +28,7 @@ interface DownloadTableProps {
   onOpenFile: (path: string) => void;
   onShowInFolder: (path: string) => void;
   onDelete: (id: string) => void;
+  onCancelSchedule: (id: string) => void;
   onOpenAdd: () => void;
 }
 
@@ -39,6 +42,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
   onOpenFile,
   onShowInFolder,
   onDelete,
+  onCancelSchedule,
   onOpenAdd,
 }) => {
   if (tasks.length === 0) {
@@ -102,6 +106,14 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
                     <div className="file-sub" title={t.url}>
                       {t.url}
                     </div>
+                    <div className="task-extras">
+                      {t.scheduled_at && <button className="pill schedule-chip" title="Bấm để huỷ hẹn giờ"
+                        onClick={(e) => { e.stopPropagation(); onCancelSchedule(t.id); }}>⏰ {formatSchedule(t.scheduled_at)}</button>}
+                      <HashBadge task={t} />
+                      {t.extracted_path && <button className="pill completed extract-link" title={t.extracted_path}
+                        onClick={(e) => { e.stopPropagation(); onOpenFile(t.extracted_path!); }}>Mở thư mục đã giải nén</button>}
+                    </div>
+                    {t.extract_error && <div className="extract-error" title={t.extract_error}>{t.extract_error}</div>}
                   </div>
                 </td>
                 <td>

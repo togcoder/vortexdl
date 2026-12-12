@@ -59,7 +59,9 @@ async fn spawn_expiring_file_server(payload: Vec<u8>) -> (String, Arc<AtomicBool
                         return;
                     }
                     total_read += n;
-                    if buf[..total_read].windows(4).any(|w| w == b"\r\n\r\n") || total_read == buf.len() {
+                    if buf[..total_read].windows(4).any(|w| w == b"\r\n\r\n")
+                        || total_read == buf.len()
+                    {
                         break;
                     }
                 }
@@ -87,7 +89,8 @@ async fn spawn_expiring_file_server(payload: Vec<u8>) -> (String, Arc<AtomicBool
                 }
 
                 if target.contains("token=old") && exp.load(Ordering::Acquire) {
-                    let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let resp =
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     let _ = sock.write_all(resp.as_bytes()).await;
                     return;
                 }
@@ -185,7 +188,12 @@ fn sqlite_wal_persists_tasks_and_recovers_interrupted_on_restart() {
             mirrors: Vec::new(),
             connections: 12,
             verify_sha256: false,
+            expected_sha256: None,
             sha256: None,
+            hash_verified: false,
+            scheduled_at: None,
+            extracted_path: None,
+            extract_error: None,
             error_message: None,
             segments: Vec::new(),
             created_at: now,
@@ -222,14 +230,17 @@ async fn local_bridge_downloads_and_refreshes_expired_403_url_end_to_end() {
         read_timeout: Duration::from_secs(3),
         ..Default::default()
     };
-    let manager = DownloadManager::open(&db_path, client_cfg, ResiliencePolicy::fast_for_tests()).unwrap();
+    let manager =
+        DownloadManager::open(&db_path, client_cfg, ResiliencePolicy::fast_for_tests()).unwrap();
     let mut settings = manager.get_settings();
     settings.download_dir = dir.path().join("downloads").to_string_lossy().to_string();
     settings.categorize_subfolders = false;
     manager.update_settings(settings).unwrap();
 
     let shutdown = CancellationToken::new();
-    let bridge = start_bridge(manager.clone(), 0, shutdown.clone()).await.unwrap();
+    let bridge = start_bridge(manager.clone(), 0, shutdown.clone())
+        .await
+        .unwrap();
     let bridge_url = format!("http://{}", bridge.local_addr);
 
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -245,8 +256,10 @@ async fn local_bridge_downloads_and_refreshes_expired_403_url_end_to_end() {
             mirrors: Vec::new(),
             connections: Some(2),
             verify_sha256: true,
+            expected_sha256: None,
             auto_start: true,
             create_paused: false,
+            scheduled_at: None,
         })
         .send()
         .await
@@ -262,7 +275,9 @@ async fn local_bridge_downloads_and_refreshes_expired_403_url_end_to_end() {
             .expect("timed out waiting for NeedsRefresh")
             .unwrap();
         if let ManagerEvent::TaskUpdated { task } = ev {
-            if task.id == created.id && matches!(task.state, DownloadState::NeedsRefresh { status: 403, .. }) {
+            if task.id == created.id
+                && matches!(task.state, DownloadState::NeedsRefresh { status: 403, .. })
+            {
                 break;
             }
         }

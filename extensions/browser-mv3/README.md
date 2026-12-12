@@ -23,11 +23,11 @@ Extension Manifest V3 cho Chrome, Microsoft Edge và Brave, kết nối ứng d�
 
 Nút **Tải video bằng VortexDL** trong panel xuất hiện trên YouTube/youtu.be, TikTok, Facebook, Instagram, Twitter/X, Vimeo, Bilibili, Dailymotion, Twitch; hoặc trang có video đang phát hay meta `og:video`. Popup cũng có nút **Tải video trang này** cho mọi tab HTTP/HTTPS và hiển thị tên trang đang mở.
 
-Lệnh gửi `POST /api/v1/video/download` với `{url, format_id?, headers, auto_start:true}`. Desktop hỗ trợ endpoint này sẽ dùng yt-dlp. Nếu endpoint trả lỗi, không tồn tại (404), hoặc không phản hồi trong 1,5 giây, extension thử thêm URL bằng `POST /api/v1/downloads` và hiển thị:
+Lệnh gửi `POST /api/v1/video/download` với `{url, format_id?, headers, auto_start:true}`. Desktop hỗ trợ endpoint này sẽ dùng yt-dlp và phản hồi ngay (metadata được worker của desktop làm giàu sau đó), nên lệnh này có ngân sách chờ 20 giây thay vì 1,5 giây. Chỉ khi endpoint **không tồn tại** (`404`/`405`, tức bản desktop cũ) extension mới thử thêm URL bằng `POST /api/v1/downloads` và hiển thị:
 
 > Bản VortexDL này chưa hỗ trợ yt-dlp — đã thêm như link thường
 
-Thông báo fallback có nghĩa là đã thêm URL trang như một link thường; bản desktop cũ có thể tải HTML thay cho video. Nếu cả hai endpoint đều thất bại, UI báo cần mở/kiểm tra VortexDL và cho phép thử lại. Mỗi request Bridge có timeout 1,5 giây, kể cả khi chờ đọc body.
+Với lỗi `500`/timeout, extension báo lỗi thật và **không** fallback, vì fallback sẽ đẩy chính trang HTML vào hàng đợi (và có thể tạo task trùng).
 
 ## Popup, gia hạn link và bắt tải
 
@@ -42,7 +42,7 @@ Thông báo fallback có nghĩa là đã thêm URL trang như một link thườ
 
 Firefox Manifest V3 hiện chưa tương thích đầy đủ với `background.service_worker` của gói này. Không coi đây là gói Firefox dùng trực tiếp: cần bản manifest/background riêng, rà soát API `chrome`/`browser`, `storage.session`, `webRequest` và kiểm thử trước khi phân phối. Hướng dẫn Load unpacked ở trên áp dụng cho Chrome/Edge/Brave.
 
-Content script không chạy trên `chrome://`, `edge://`, trang quản lý extension, cửa hàng extension và các trang bị trình duyệt cấm chèn script. Không bắt được URL `blob:` làm nguồn tải thông thường, không giải mã DRM, không ghép mọi stream audio/video bằng chính extension. Khả năng tải video, ghép HLS/DASH và đăng nhập phụ thuộc Desktop/yt-dlp, nguồn phát và header/cookie có sẵn. Nhận diện site chỉ là gợi ý hiển thị nút, không bảo đảm mọi video đều tải được. Sau timeout của một lệnh POST, Bridge có thể đã nhận lệnh; cần kiểm tra danh sách task trước khi gửi lại để tránh thêm trùng.
+Content script không chạy trên `chrome://`, `edge://`, trang quản lý extension, cửa hàng extension và các trang bị trình duyệt cấm chèn script. Không bắt được URL `blob:` làm nguồn tải thông thường, không giải mã DRM, không ghép mọi stream audio/video bằng chính extension. Khả năng tải video, ghép HLS/DASH và đăng nhập phụ thuộc Desktop/yt-dlp, nguồn phát và header/cookie có sẵn. Nhận diện site chỉ là gợi ý hiển thị nút, không bảo đảm mọi video đều tải được. Nếu request media đầu tiên xảy ra đúng lúc service worker vừa khởi động lại sau khi ngủ, stream đó có thể không được bắt — tải lại trang hoặc bấm **Làm mới** trong popup rồi phát lại video. Sau timeout của một lệnh POST, Bridge có thể đã nhận lệnh; cần kiểm tra danh sách task trước khi gửi lại để tránh thêm trùng.
 
 ## Kiểm chứng bằng Node (không cài dependency)
 

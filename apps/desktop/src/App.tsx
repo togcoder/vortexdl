@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { postActionLabel } from "./utils/utilities";
 import { api } from "./api";
 import { AddDownloadModal } from "./components/AddDownloadModal";
 import { BatchModal } from "./components/BatchModal";
@@ -16,6 +17,7 @@ import type {
   BridgeStatus,
   CapturedMediaItem,
   TaskRecord,
+  PostAction,
 } from "./types";
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -30,6 +32,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   close_to_tray: true,
   auto_resume_on_startup: false,
   bridge_port: 17171,
+  post_action: "none", post_action_delay_secs: 60,
+  clipboard_monitor: false, auto_extract: false, notify_on_complete: true,
 };
 
 export const App: React.FC = () => {
@@ -37,6 +41,9 @@ export const App: React.FC = () => {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus | null>(null);
   const [capturedMedia, setCapturedMedia] = useState<CapturedMediaItem[]>([]);
+  const [clipboardUrl, setClipboardUrl] = useState<string | null>(null);
+  const [postCountdown, setPostCountdown] = useState<{ action: PostAction; seconds: number } | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [networkOnline, setNetworkOnline] = useState(true);
 
   const [filter, setFilter] = useState<CategoryFilter>("all");
@@ -58,6 +65,8 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
+    let unlistenClipboard: (() => void) | undefined;
+    let disposed = false;
 
     (async () => {
       try {
@@ -76,6 +85,7 @@ export const App: React.FC = () => {
         console.error("Failed to initialize VortexDL state:", err);
       }
 
+      unlistenClipboard = await api.subscribeClipboardUrl((url) => setClipboardUrl(url));
       unlisten = await api.subscribeEvents((ev) => {
         switch (ev.type) {
           case "task_added":
@@ -116,15 +126,28 @@ export const App: React.FC = () => {
           case "network_status_changed":
             setNetworkOnline(ev.online);
             break;
+          case "post_action_countdown":
+            setPostCountdown({ action: ev.action, seconds: ev.seconds_remaining });
+            break;
+          case "post_action_cancelled":
+            setPostCountdown(null);
+            break;
+          case "post_action_finished":
+            setPostCountdown(null);
+            if (ev.dry_run) setNotice(`Đã mô phỏng: ${postActionLabel[ev.action]}. Chưa thực hiện hành động nguồn.`);
+            break;
           case "settings_updated":
             setSettings(ev.settings);
             break;
         }
       });
+      if (disposed) { unlisten?.(); unlistenClipboard?.(); }
     })();
 
     return () => {
+      disposed = true;
       unlisten?.();
+      unlistenClipboard?.();
     };
   }, []);
 
@@ -139,6 +162,10 @@ export const App: React.FC = () => {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
+
+  const runAction = async (action: () => Promise<unknown>) => {
+    try { await action(); } catch (error) { setNotice(String(error)); }
+  };
 
   const filteredTasks = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -200,6 +227,23 @@ export const App: React.FC = () => {
           onOpenSettings={() => setShowSettings(true)}
         />
 
+        {postCountdown && <div className="global-banner power-banner" role="status">
+          <div><strong>{postActionLabel[postCountdown.action]} sau {postCountdown.seconds} giây</strong>
+            <span>Hàng đợi đã hoàn tất. Hãy lưu công việc của bạn.</span></div>
+          <button className="btn" onClick={() => runAction(() => api.triggerPostActionNow())}>Thực hiện ngay</button>
+          <button className="btn btn-warning" onClick={() => runAction(async () => {
+            await api.cancelPostAction(); setPostCountdown(null);
+          })}>Huỷ</button>
+        </div>}
+        {clipboardUrl && <div className="global-banner" role="status">
+          <div><strong>Đã phát hiện link trong clipboard</strong><span title={clipboardUrl}>{clipboardUrl}</span></div>
+          <button className="btn btn-primary" onClick={() => {
+            setAddPrompt({ url: clipboardUrl }); setShowAdd(true); setClipboardUrl(null);
+          }}>Thêm</button><button className="btn" onClick={() => setClipboardUrl(null)}>Bỏ qua</button>
+        </div>}
+        {notice && <div className="global-banner" role="alert"><div>{notice}</div>
+          <button className="btn" onClick={() => setNotice(null)}>Đóng</button></div>}
+
         <DownloadTable
           tasks={filteredTasks}
           selectedId={selectedId}
@@ -210,6 +254,7 @@ export const App: React.FC = () => {
           onOpenFile={(path) => api.openDownloadedFile(path)}
           onShowInFolder={(path) => api.showInFolder(path)}
           onDelete={(id) => api.removeTask(id, false)}
+          onCancelSchedule={(id) => runAction(() => api.scheduleTask(id, null))}
           onOpenAdd={() => {
             setAddPrompt(null);
             setShowAdd(true);
@@ -220,6 +265,7 @@ export const App: React.FC = () => {
           task={selectedTask}
           onRefresh={(task) => setRefreshTask(task)}
           onShowInFolder={(path) => api.showInFolder(path)}
+          onOpenExtracted={(path) => runAction(() => api.openDownloadedFile(path))}
         />
       </div>
 

@@ -38,6 +38,14 @@ export const api = {
     invoke<string[]>("expand_batch_preview", { pattern }),
   addBatchDownloads: (pattern: string, connections: number | null, autoStart: boolean) =>
     invoke<TaskRecord[]>("add_batch_downloads", { pattern, connections, autoStart }),
+  scheduleTask: (id: string, scheduledAt: string | null) =>
+    invoke<TaskRecord>("schedule_task", { id, scheduledAt }),
+  cancelPostAction: () => invoke<void>("cancel_post_action"),
+  triggerPostActionNow: () => invoke<void>("trigger_post_action_now"),
+  scanSiteLinks: (url: string, filters: string[], limit = 100) =>
+    invoke<string[]>("scan_site_links", { url, filters, limit }),
+  subscribeClipboardUrl: (handler: (url: string) => void): Promise<UnlistenFn> =>
+    listen<{ url: string }>("vortex://clipboard-url", (event) => handler(event.payload.url)),
   pauseTask: (id: string) => invoke<void>("pause_task", { id }),
   resumeTask: (id: string) => invoke<void>("resume_task", { id }),
   pauseAll: () => invoke<void>("pause_all"),

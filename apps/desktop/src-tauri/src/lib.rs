@@ -1,8 +1,10 @@
+mod clipboard;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 use tokio_util::sync::CancellationToken;
 use vortex_core::{HttpClientConfig, ResiliencePolicy};
@@ -206,6 +208,52 @@ async fn refresh_task_url(
 }
 
 #[tauri::command]
+async fn schedule_task(
+    state: State<'_, DesktopState>,
+    id: String,
+    scheduled_at: Option<String>,
+) -> Result<TaskRecord, String> {
+    let scheduled_at = scheduled_at
+        .map(|raw| serde_json::from_value(serde_json::Value::String(raw)))
+        .transpose()
+        .map_err(|e| format!("Thời gian ISO-8601 không hợp lệ: {e}"))?;
+    state
+        .manager
+        .schedule_task(&id, scheduled_at)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cancel_post_action(state: State<'_, DesktopState>) -> Result<(), String> {
+    state.manager.cancel_post_action().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn trigger_post_action_now(state: State<'_, DesktopState>) -> Result<(), String> {
+    state
+        .manager
+        .trigger_post_action_now()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn scan_site_links(
+    state: State<'_, DesktopState>,
+    url: String,
+    filters: Option<Vec<String>>,
+    limit: Option<usize>,
+) -> Result<Vec<String>, String> {
+    state
+        .manager
+        .scan_site_links(&url, filters.unwrap_or_default(), limit.unwrap_or(100))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn list_captured_media(state: State<'_, DesktopState>) -> Vec<CapturedMediaItem> {
     state.manager.list_captured_media()
 }
@@ -304,6 +352,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             // `VORTEXDL_APP_DATA_DIR` lets scripts/smoke.ps1 run a disposable instance
             // (its own tasks DB + video tools) without touching the real user profile.
@@ -329,12 +378,39 @@ pub fn run() {
             let mut rx = manager.subscribe();
             let app_handle = app.handle().clone();
             let shutdown_events = shutdown.clone();
+            let mgr_events = manager.clone();
+            let mut notified_states: HashMap<String, String> = HashMap::new();
+            clipboard::spawn_monitor(app.handle().clone(), manager.clone(), shutdown.clone());
             tauri::async_runtime::spawn(async move {
                 loop {
                     tokio::select! {
                         _ = shutdown_events.cancelled() => break,
                         res = rx.recv() => {
-                            let Ok(ev) = res else { break; };
+                            let ev = match res {
+                                Ok(ev) => ev,
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(_) => break,
+                            };
+                            match &ev {
+                                ManagerEvent::TaskAdded { task } | ManagerEvent::TaskUpdated { task } => {
+                                    let label = match task.state {
+                                        vortex_core::DownloadState::Completed => "Đã tải xong",
+                                        vortex_core::DownloadState::Failed { .. } => "Tải thất bại",
+                                        vortex_core::DownloadState::NeedsRefresh { .. } => "Cần gia hạn link tải",
+                                        _ => "",
+                                    };
+                                    let changed = notified_states.insert(task.id.clone(), label.into()).as_deref() != Some(label);
+                                    if changed && !label.is_empty() && mgr_events.get_settings().notify_on_complete
+                                        && !cfg!(test) && std::env::var_os("VORTEXDL_TEST_MODE").is_none() {
+                                        if let Err(error) = app_handle.notification().builder().title(format!("VortexDL — {label}"))
+                                            .body(&task.filename).show() {
+                                            tracing::warn!(%error, "could not show notification");
+                                        }
+                                    }
+                                },
+                                ManagerEvent::TaskRemoved { id } => { notified_states.remove(id); },
+                                _ => {},
+                            }
                             if matches!(ev, ManagerEvent::IncomingBridgePrompt { .. }) {
                                 focus_main_window(&app_handle);
                             }
@@ -392,6 +468,10 @@ pub fn run() {
             remove_task,
             refresh_task_url,
             list_captured_media,
+            schedule_task,
+            cancel_post_action,
+            trigger_post_action_now,
+            scan_site_links,
             open_downloaded_file,
             show_in_folder,
         ])

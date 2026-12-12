@@ -1,5 +1,6 @@
 import React from "react";
 import { FolderOpen, RefreshCw } from "lucide-react";
+import { HashBadge } from "./HashBadge";
 import type { TaskRecord } from "../types";
 import { formatBytes } from "../utils/format";
 
@@ -7,12 +8,14 @@ interface InspectorDrawerProps {
   task: TaskRecord | null;
   onRefresh: (task: TaskRecord) => void;
   onShowInFolder: (path: string) => void;
+  onOpenExtracted: (path: string) => void;
 }
 
 export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   task,
   onRefresh,
   onShowInFolder,
+  onOpenExtracted,
 }) => {
   if (!task) {
     return (
@@ -37,6 +40,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
             {task.resumable ? "Hỗ trợ Resume" : "Single-stream"}
           </span>
           <span className="badge-count">{task.segments.length} segments</span>
+          <HashBadge task={task} />
         </div>
 
         <div style={{ display: "flex", gap: 6 }}>
@@ -45,6 +49,9 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
               <RefreshCw size={13} /> Cập nhật link mới (Refresh Address)
             </button>
           )}
+          {task.extracted_path && <button className="btn" onClick={() => onOpenExtracted(task.extracted_path!)}>
+            <FolderOpen size={13} /> Mở thư mục đã giải nén
+          </button>}
           <button className="btn" onClick={() => onShowInFolder(task.dest_path)}>
             <FolderOpen size={13} /> Thư mục lưu
           </button>
@@ -98,11 +105,18 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
           <span className="kv-val">{task.etag ?? "(không có ETag)"}</span>
         </div>
         <div className="kv">
-          <span className="kv-label">SHA-256 / Lỗi gần nhất</span>
+          <span className="kv-label">SHA-256 nhận được</span>
           <span className="kv-val" title={task.sha256 ?? task.error_message ?? ""}>
             {task.sha256 ?? task.error_message ?? "—"}
           </span>
         </div>
+        {task.expected_sha256 && <div className="kv">
+          <span className="kv-label">SHA-256 mong đợi</span><span className="kv-val" title={task.expected_sha256}>{task.expected_sha256}</span>
+        </div>}
+        {(task.error_message || task.extract_error) && <div className="kv inspector-error">
+          <span className="kv-label">Lỗi gần nhất</span><span className="kv-val" title={task.error_message ?? task.extract_error ?? ""}>
+            {task.error_message ?? task.extract_error}</span>
+        </div>}
       </div>
     </section>
   );

@@ -4,6 +4,8 @@
 
 const BRIDGE_BASE = "http://127.0.0.1:17171/api/v1";
 const BRIDGE_TIMEOUT_MS = 1500;
+// Video hand-off may need metadata extraction on the desktop side; allow a longer budget.
+const VIDEO_BRIDGE_TIMEOUT_MS = 20000;
 const SESSION_KEY = "vortex_captured_media_by_tab";
 const PANEL_STATE_PREFIX = "vortex_panel_collapsed_";
 const MAX_STREAMS_PER_TAB = 50;
@@ -252,12 +254,13 @@ async function pushMediaToDesktop(tabId, entry) {
 
 // The timeout covers both response headers and body reads, including a stalled body.
 async function bridgeRequest(path, options = {}) {
+  const { timeoutMs = BRIDGE_TIMEOUT_MS, ...init } = options;
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), BRIDGE_TIMEOUT_MS);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(`${BRIDGE_BASE}${path}`, {
-      ...options,
-      headers: { "Content-Type": "application/json", ...options.headers },
+      ...init,
+      headers: { "Content-Type": "application/json", ...init.headers },
       signal: controller.signal,
     });
     const text = await response.text();
@@ -325,11 +328,25 @@ async function handoffToDesktop({ url, referer, filename, autoStart, extraHeader
 async function downloadPageVideo({ url, formatId, extraHeaders }) {
   if (!isHttpUrl(url)) return { ok: false, error: "Hãy mở một trang video http/https." };
   const headers = await downloadHeaders(url, url, extraHeaders);
+  // The desktop answers this endpoint immediately (metadata is enriched by its worker),
+  // but give it a wider budget than the 1.5 s health/intake calls.
   const result = await bridgeRequest("/video/download", {
+    timeoutMs: VIDEO_BRIDGE_TIMEOUT_MS,
     method: "POST",
     body: JSON.stringify({ url, format_id: formatId, headers, auto_start: true }),
   });
   if (result.ok) return { ok: true, fallback: false, message: "Đã gửi video sang VortexDL." };
+  // Only an endpoint that does not exist on the desktop app justifies the link fallback.
+  // For timeouts/server errors a fallback would enqueue the HTML page (and possibly create
+  // a duplicate), so report the real problem instead.
+  const endpointMissing = result.status === 404 || result.status === 405;
+  if (!endpointMissing) {
+    return {
+      ok: false,
+      fallback: false,
+      error: result.error || "VortexDL không phản hồi. Hãy kiểm tra ứng dụng đang chạy rồi thử lại.",
+    };
+  }
   const fallback = await handoffToDesktop({ url, referer: url, extraHeaders: headers, autoStart: true });
   return fallback.ok
     ? { ok: true, fallback: true, message: VIDEO_FALLBACK_MESSAGE }

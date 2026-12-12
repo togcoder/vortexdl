@@ -5,8 +5,13 @@ use crate::models::{
     CapturedMediaItem, InspectResult, ManagerEvent, RefreshUrlInput, TaskKind, TaskRecord,
     VideoSourceMeta,
 };
+use crate::post_action::PostActionController;
+use crate::utilities::{
+    clipboard_url_is_new, extract_first_http_url, is_schedule_due, normalize_expected_sha256,
+    parse_site_links, powershell_quote, sha256_mismatch,
+};
 use crate::video::{self, VideoInfo, VideoOutcome, VideoToolStatus, VideoToolsProgress};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -68,6 +73,8 @@ pub struct DownloadManager {
     bridge_running: AtomicBool,
     bridge_port: AtomicU16,
     interrupted_ids: Mutex<Vec<String>>,
+    schedule_lock: tokio::sync::Mutex<()>,
+    post_action: PostActionController,
 }
 
 impl DownloadManager {
@@ -133,6 +140,8 @@ impl DownloadManager {
             bridge_running: AtomicBool::new(false),
             bridge_port: AtomicU16::new(bridge_port),
             interrupted_ids: Mutex::new(interrupted_ids),
+            schedule_lock: tokio::sync::Mutex::new(()),
+            post_action: PostActionController::default(),
         }))
     }
 
@@ -198,8 +207,195 @@ impl DownloadManager {
             std::mem::take(&mut *guard)
         };
         for id in ids {
-            let _ = self.start_or_resume(&id).await;
+            if self.get_task(&id).is_some_and(|t| t.scheduled_at.is_none()) {
+                let _ = self.start_or_resume(&id).await;
+            }
         }
+    }
+
+    /// Starts the one-second timer; the caller owns shutdown for the whole application.
+    pub fn spawn_scheduler(
+        self: &Arc<Self>,
+        shutdown: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        let manager = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break,
+                    _ = interval.tick() => {
+                        manager.scheduler_tick().await;
+                        manager.post_action_tick().await;
+                    }
+                }
+            }
+        })
+    }
+
+    pub async fn scheduler_tick(self: &Arc<Self>) -> usize {
+        let _lock = self.schedule_lock.lock().await;
+        let now = Utc::now();
+        let mut due: Vec<_> = self
+            .list_tasks()
+            .into_iter()
+            .filter(|task| {
+                matches!(task.state, DownloadState::Queued | DownloadState::Paused)
+                    && is_schedule_due(task.scheduled_at, now)
+            })
+            .collect();
+        due.sort_by_key(|task| task.scheduled_at);
+        let mut started = 0;
+        for task in due {
+            if self.start_or_resume(&task.id).await.is_ok() {
+                started += 1;
+            }
+        }
+        started
+    }
+
+    pub async fn schedule_task(
+        &self,
+        id: &str,
+        scheduled_at: Option<DateTime<Utc>>,
+    ) -> Result<TaskRecord, ServiceError> {
+        let _lock = self.schedule_lock.lock().await;
+        let task = self
+            .get_task(id)
+            .ok_or_else(|| ServiceError::NotFound(id.into()))?;
+        if scheduled_at.is_some()
+            && (!matches!(task.state, DownloadState::Queued | DownloadState::Paused)
+                || self
+                    .active_cancels
+                    .lock()
+                    .expect("cancels lock")
+                    .contains_key(id))
+        {
+            return Err(ServiceError::InvalidInput(
+                "Hãy tạm dừng tác vụ trước khi đặt lịch tải.".into(),
+            ));
+        }
+        self.mutate_task(id, true, |task| {
+            // A scheduled Queued task has no worker. Cancelling must leave a resumable
+            // Paused task rather than a permanently queued row without an executor.
+            if scheduled_at.is_none() && task.scheduled_at.is_some()
+                && matches!(task.state, DownloadState::Queued) {
+                task.state = DownloadState::Paused;
+            }
+            task.scheduled_at = scheduled_at;
+        }).ok_or_else(|| ServiceError::NotFound(id.into()))
+    }
+
+    async fn post_action_tick(&self) {
+        let states: Vec<_> = self
+            .list_tasks()
+            .into_iter()
+            .map(|task| task.state)
+            .collect();
+        self.post_action
+            .tick(
+                &self.get_settings(),
+                &states,
+                self.active_running.load(Ordering::Acquire) > 0,
+                |ev| self.emit_event(ev),
+            )
+            .await;
+    }
+
+    pub async fn cancel_post_action(&self) {
+        self.post_action.cancel(|ev| self.emit_event(ev)).await;
+    }
+
+    pub async fn trigger_post_action_now(&self) -> Result<(), ServiceError> {
+        let states: Vec<_> = self
+            .list_tasks()
+            .into_iter()
+            .map(|task| task.state)
+            .collect();
+        self.post_action
+            .trigger_now(
+                &states,
+                self.active_running.load(Ordering::Acquire) > 0,
+                |ev| self.emit_event(ev),
+            )
+            .await
+            .map_err(ServiceError::InvalidInput)
+    }
+
+    /// Records the last clipboard URL even when it already exists in the task list.
+    pub fn accept_clipboard_url(
+        &self,
+        text: &str,
+        previous: &mut Option<String>,
+    ) -> Option<String> {
+        let url = extract_first_http_url(text)?;
+        let tasks = self.live_tasks.read().expect("live_tasks lock");
+        let is_new = clipboard_url_is_new(
+            &url,
+            previous.as_deref(),
+            tasks.values().map(|t| t.url.as_str()),
+        );
+        *previous = Some(url.clone());
+        is_new.then_some(url)
+    }
+
+    pub async fn scan_site_links(
+        &self,
+        url: &str,
+        filters: Vec<String>,
+        limit: usize,
+    ) -> Result<Vec<String>, ServiceError> {
+        let url = reqwest::Url::parse(url.trim())
+            .map_err(|e| ServiceError::InvalidInput(e.to_string()))?;
+        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+            return Err(ServiceError::InvalidInput(
+                "URL trang phải bắt đầu bằng http:// hoặc https://.".into(),
+            ));
+        }
+        let cfg = &self.engine_cfg;
+        let mut builder = reqwest::Client::builder()
+            .user_agent(&cfg.user_agent)
+            .connect_timeout(cfg.connect_timeout)
+            .timeout(std::time::Duration::from_secs(30));
+        if cfg.no_proxy {
+            builder = builder.no_proxy();
+        } else if let Some(proxy) = cfg.proxy.as_deref().filter(|s| !s.trim().is_empty()) {
+            builder = builder.proxy(
+                reqwest::Proxy::all(proxy)
+                    .map_err(|e| ServiceError::InvalidInput(e.to_string()))?,
+            );
+        }
+        let client = builder
+            .build()
+            .map_err(|e| ServiceError::InvalidInput(e.to_string()))?;
+        let mut response = client
+            .get(url)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| ServiceError::InvalidInput(format!("Không đọc được trang: {e}")))?;
+        let base = response.url().clone();
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| ServiceError::InvalidInput(e.to_string()))?
+        {
+            if body.len() + chunk.len() > 8 * 1024 * 1024 {
+                return Err(ServiceError::InvalidInput(
+                    "Trang vượt giới hạn 8 MiB.".into(),
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(parse_site_links(
+            &String::from_utf8_lossy(&body),
+            &base,
+            &filters,
+            limit.min(500),
+        ))
     }
 
     pub fn get_settings(&self) -> AppSettings {
@@ -318,6 +514,8 @@ impl DownloadManager {
             return Err(ServiceError::InvalidInput("URL cannot be empty".into()));
         }
 
+        let expected_sha256 = normalize_expected_sha256(input.expected_sha256.as_deref())
+            .map_err(ServiceError::InvalidInput)?;
         let settings = self.get_settings();
         let raw_name = input
             .filename
@@ -379,7 +577,12 @@ impl DownloadManager {
                 .connections
                 .unwrap_or(settings.default_connections)
                 .clamp(1, 64),
-            verify_sha256: input.verify_sha256,
+            verify_sha256: input.verify_sha256 || expected_sha256.is_some(),
+            expected_sha256,
+            hash_verified: false,
+            scheduled_at: input.scheduled_at,
+            extracted_path: None,
+            extract_error: None,
             sha256: None,
             error_message: None,
             segments: Vec::new(),
@@ -394,7 +597,7 @@ impl DownloadManager {
             .insert(task.id.clone(), task.clone());
         self.emit_event(ManagerEvent::TaskAdded { task: task.clone() });
 
-        if input.auto_start && !input.create_paused {
+        if input.auto_start && !input.create_paused && input.scheduled_at.is_none() {
             self.start_or_resume(&task.id).await?;
         }
 
@@ -463,6 +666,8 @@ impl DownloadManager {
         let url = input.url.trim();
         video::validate_video_input(url, &input.headers)
             .map_err(|e| ServiceError::InvalidInput(e.to_string()))?;
+        let expected_sha256 = normalize_expected_sha256(input.expected_sha256.as_deref())
+            .map_err(ServiceError::InvalidInput)?;
         let settings = self.get_settings();
         let format_id = input
             .format_id
@@ -470,28 +675,17 @@ impl DownloadManager {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&settings.video_format)
             .to_owned();
-        let mut meta = if let Some(meta) = input.source_meta {
-            meta
-        } else if self.get_video_tool_status().ytdlp_path.is_some() {
-            let info = self.inspect_video_url(url, &input.headers).await?;
-            VideoSourceMeta {
-                title: info.title,
-                thumbnail: info.thumbnail,
-                duration_secs: info.duration_secs,
-                format_id: format_id.clone(),
-                webpage_url: info.webpage_url,
-                output_template: None,
-            }
-        } else {
-            VideoSourceMeta {
-                title: "Video".into(),
-                thumbnail: None,
-                duration_secs: None,
-                format_id: format_id.clone(),
-                webpage_url: url.into(),
-                output_template: None,
-            }
-        };
+        let mut meta = input.source_meta.unwrap_or_else(|| VideoSourceMeta {
+            // Keep enqueue fast: the browser extension posts this endpoint with a 1.5-3s
+            // budget, so metadata extraction must not block the response. The worker
+            // enriches title/thumbnail/formats before it starts yt-dlp.
+            title: "Video".into(),
+            thumbnail: None,
+            duration_secs: None,
+            format_id: format_id.clone(),
+            webpage_url: url.into(),
+            output_template: None,
+        });
         meta.format_id = format_id;
         let id = uuid::Uuid::new_v4().to_string();
         let title: String = sanitize_filename(&meta.title).chars().take(120).collect();
@@ -540,7 +734,12 @@ impl DownloadManager {
             headers: input.headers,
             mirrors: Vec::new(),
             connections: 1,
-            verify_sha256: input.verify_sha256,
+            verify_sha256: input.verify_sha256 || expected_sha256.is_some(),
+            expected_sha256,
+            hash_verified: false,
+            scheduled_at: None,
+            extracted_path: None,
+            extract_error: None,
             sha256: None,
             error_message: None,
             segments: Vec::new(),
@@ -577,6 +776,8 @@ impl DownloadManager {
                     mirrors: Vec::new(),
                     connections,
                     verify_sha256: false,
+                    expected_sha256: None,
+                    scheduled_at: None,
                     auto_start,
                     create_paused: !auto_start,
                 })
@@ -607,6 +808,10 @@ impl DownloadManager {
 
         self.mutate_task(id, true, |t| {
             t.state = DownloadState::Queued;
+            t.scheduled_at = None;
+            t.hash_verified = false;
+            t.sha256 = None;
+            t.extract_error = None;
             t.error_message = None;
         });
 
@@ -771,15 +976,7 @@ impl DownloadManager {
                 sha256,
                 ..
             }) => {
-                self.mutate_task(&task_id, true, |t| {
-                    t.state = DownloadState::Completed;
-                    t.total_bytes = total_bytes;
-                    t.downloaded_bytes = total_bytes;
-                    t.speed_bps = 0;
-                    t.active_connections = 0;
-                    t.sha256 = sha256;
-                    t.error_message = None;
-                });
+                self.complete_task(&task_id, total_bytes, sha256).await;
             }
             Ok(DownloadOutcome::Paused {
                 downloaded_bytes,
@@ -836,6 +1033,53 @@ impl DownloadManager {
         cancel: CancellationToken,
     ) {
         let tools = video::resolve_video_tools(&self.get_settings(), &self.tools_dir);
+        // Tasks enqueued from the browser extension only carry a placeholder title so the
+        // bridge can answer immediately. Enrich them here (once, before any bytes are
+        // written) so the file keeps a human-readable name and the UI shows real metadata.
+        let needs_meta = task
+            .source_meta
+            .as_ref()
+            .map(|m| m.title.trim().is_empty() || m.title == "Video")
+            .unwrap_or(true);
+        if needs_meta && tools.ytdlp.is_some() && task.downloaded_bytes == 0 {
+            if let Ok(info) = video::inspect_video(&tools, &task.url, &task.headers).await {
+                let id8: String = task.id.chars().take(8).collect();
+                let title: String = sanitize_filename(&info.title).chars().take(120).collect();
+                let filename = format!("{title} [{id8}].mp4");
+                let destination = self.build_unique_dest(&filename, Category::Video);
+                let stem = destination
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("video")
+                    .replace('%', "%%");
+                let template = destination
+                    .with_file_name(format!("{stem}.%(ext)s"))
+                    .to_string_lossy()
+                    .into_owned();
+                self.mutate_task(&task_id, true, |t| {
+                    t.source_meta = Some(VideoSourceMeta {
+                        title: info.title.clone(),
+                        thumbnail: info.thumbnail.clone(),
+                        duration_secs: info.duration_secs,
+                        format_id: t
+                            .source_meta
+                            .as_ref()
+                            .map(|m| m.format_id.clone())
+                            .unwrap_or_else(|| video::BEST_VIDEO_FORMAT.into()),
+                        webpage_url: info.webpage_url.clone(),
+                        output_template: Some(template.clone()),
+                    });
+                    t.dest_path = destination.to_string_lossy().into_owned();
+                    t.filename = destination
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                });
+            }
+        }
+        let enriched = self.get_task(&task_id).unwrap_or(task);
+        let task = enriched;
         self.mutate_task(&task_id, true, |t| {
             t.state = DownloadState::Downloading;
             t.active_connections = 1;
@@ -904,7 +1148,9 @@ impl DownloadManager {
             } => {
                 let mut sha256 = None;
                 let mut verify_error = None;
-                if task.verify_sha256 && self.get_task(&task_id).is_some() {
+                if (task.verify_sha256 || task.expected_sha256.is_some())
+                    && self.get_task(&task_id).is_some()
+                {
                     self.mutate_task(&task_id, true, |t| t.state = DownloadState::Verifying);
                     let path = final_path.clone();
                     match tokio::task::spawn_blocking(move || vortex_core::compute_sha256(&path))
@@ -926,15 +1172,18 @@ impl DownloadManager {
                     t.downloaded_bytes = total_bytes;
                     t.speed_bps = 0;
                     t.active_connections = 0;
-                    t.sha256 = sha256;
+                    t.sha256 = sha256.clone();
                     t.state = match &verify_error {
                         Some(reason) => DownloadState::Failed {
                             reason: reason.clone(),
                         },
-                        None => DownloadState::Completed,
+                        None => DownloadState::Verifying,
                     };
-                    t.error_message = verify_error;
+                    t.error_message = verify_error.clone();
                 });
+                if verify_error.is_none() {
+                    self.complete_task(&task_id, total_bytes, sha256).await;
+                }
             }
             VideoOutcome::Paused { downloaded } => {
                 self.mutate_task(&task_id, true, |t| {
@@ -967,6 +1216,68 @@ impl DownloadManager {
         self.cleanup_removed_video(&task_id);
     }
 
+    async fn complete_task(&self, id: &str, total_bytes: u64, sha256: Option<String>) {
+        let completed = self.mutate_task(id, true, |task| {
+            let mismatch = sha256_mismatch(task.expected_sha256.as_deref(), sha256.as_deref());
+            task.hash_verified = task.expected_sha256.is_some() && mismatch.is_none();
+            task.state = match &mismatch {
+                Some(reason) => DownloadState::Failed {
+                    reason: reason.clone(),
+                },
+                None => DownloadState::Completed,
+            };
+            task.error_message = mismatch;
+            task.total_bytes = total_bytes;
+            task.downloaded_bytes = total_bytes;
+            task.speed_bps = 0;
+            task.active_connections = 0;
+            task.sha256 = sha256;
+        });
+        if let Some(task) = completed.filter(|t| matches!(t.state, DownloadState::Completed)) {
+            self.post_action.completed();
+            if self.get_settings().auto_extract
+                && Path::new(&task.dest_path)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+            {
+                self.extract_zip(&task).await;
+            }
+        }
+    }
+
+    async fn extract_zip(&self, task: &TaskRecord) {
+        let destination = Path::new(&task.dest_path).with_extension("");
+        let script = format!("$ErrorActionPreference='Stop'; Expand-Archive -LiteralPath {} -DestinationPath {} -Force",
+            powershell_quote(&task.dest_path), powershell_quote(&destination.to_string_lossy()));
+        let mut command = tokio::process::Command::new("powershell.exe");
+        command
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(0x08000000);
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(120), command.output()).await;
+        let error = match result {
+            Ok(Ok(output)) if output.status.success() => None,
+            Ok(Ok(output)) => Some(format!(
+                "Không giải nén được ZIP: {}",
+                String::from_utf8_lossy(&output.stderr)
+                    .chars()
+                    .take(2048)
+                    .collect::<String>()
+                    .trim()
+            )),
+            Ok(Err(error)) => Some(format!("Không chạy được Expand-Archive: {error}")),
+            Err(_) => Some("Giải nén quá thời gian 120 giây.".into()),
+        };
+        self.mutate_task(&task.id, true, |task| {
+            task.extracted_path = error
+                .is_none()
+                .then(|| destination.to_string_lossy().into_owned());
+            task.extract_error = error;
+        });
+    }
+
     fn cleanup_removed_video(&self, id: &str) {
         if let Some(task) = self
             .pending_video_deletes
@@ -995,8 +1306,21 @@ impl DownloadManager {
         if self.get_task(id).is_none() {
             return Err(ServiceError::NotFound(id.to_string()));
         }
-        if let Some(token) = self.active_cancels.lock().expect("cancels lock").get(id) {
-            token.cancel();
+        let cancelled = {
+            let cancels = self.active_cancels.lock().expect("cancels lock");
+            if let Some(token) = cancels.get(id) {
+                token.cancel();
+                true
+            } else {
+                false
+            }
+        };
+        if !cancelled {
+            self.mutate_task(id, true, |t| {
+                if matches!(t.state, DownloadState::Queued) {
+                    t.state = DownloadState::Paused;
+                }
+            });
         }
         Ok(())
     }
@@ -1022,7 +1346,7 @@ impl DownloadManager {
                 matches!(
                     t.state,
                     DownloadState::Paused | DownloadState::Failed { .. }
-                )
+                ) && t.scheduled_at.is_none()
             })
             .map(|t| t.id)
             .collect();

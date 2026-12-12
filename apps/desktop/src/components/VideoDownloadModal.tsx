@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Download, Film, X } from "lucide-react";
 import { api } from "../api";
 import type { AddVideoDownloadInput, AppSettings, VideoFormat, VideoInfo } from "../types";
+import { normalizeExpectedHash } from "../utils/utilities";
 import { formatBytes } from "../utils/format";
 import { useVideoTools } from "./useVideoTools";
 
@@ -29,6 +30,7 @@ function formatLabel(format: VideoFormat): string {
 
 export const VideoDownloadModal: React.FC<Props> = ({ settings, onClose, onSubmit }) => {
   const [url, setUrl] = useState("");
+  const [expectedSha256, setExpectedSha256] = useState("");
   const [info, setInfo] = useState<VideoInfo | null>(null);
   const [format, setFormat] = useState(settings.video_format);
   const [inspecting, setInspecting] = useState(false);
@@ -67,6 +69,7 @@ export const VideoDownloadModal: React.FC<Props> = ({ settings, onClose, onSubmi
     try {
       await onSubmit({
         url: url.trim(), format_id: format, auto_start: autoStart,
+        expected_sha256: normalizeExpectedHash(expectedSha256),
         source_meta: { title: info.title, thumbnail: info.thumbnail, duration_secs: info.duration_secs,
           format_id: format, webpage_url: info.webpage_url },
       });
@@ -90,6 +93,11 @@ export const VideoDownloadModal: React.FC<Props> = ({ settings, onClose, onSubmi
             <label htmlFor="video-url">Link video hoặc stream</label>
             <input id="video-url" className="input" autoFocus placeholder="YouTube, TikTok, Facebook, X, HLS/DASH..."
               value={url} onChange={(e) => setUrl(e.target.value)} />
+          </div>
+          <div className="field">
+            <label htmlFor="video-expected-sha256">SHA-256 mong đợi (tuỳ chọn)</label>
+            <input id="video-expected-sha256" className="input hash-input" spellCheck={false} placeholder="Mã hash của file video sau khi ghép"
+              value={expectedSha256} onChange={(e) => setExpectedSha256(e.target.value)} />
           </div>
           {tools.status && !tools.status.ready && (
             <div className="probe-box video-warning">

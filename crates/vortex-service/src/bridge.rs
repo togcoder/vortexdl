@@ -31,6 +31,7 @@ pub async fn start_bridge(
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     let local_addr = listener.local_addr()?;
     manager.set_bridge_status(true, local_addr.port());
+    manager.spawn_scheduler(shutdown.clone());
 
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -44,6 +45,8 @@ pub async fn start_bridge(
             get(list_downloads_handler).post(add_download_handler),
         )
         .route("/api/v1/downloads/{id}/url", patch(refresh_url_handler))
+        .route("/api/v1/downloads/{id}/schedule", patch(schedule_handler))
+        .route("/api/v1/grab", axum::routing::post(grab_handler))
         .route(
             "/api/v1/media/captured",
             get(list_media_handler).post(record_media_handler),
@@ -90,7 +93,7 @@ async fn add_download_handler(
     State(mgr): State<Arc<DownloadManager>>,
     Json(input): Json<AddDownloadInput>,
 ) -> impl IntoResponse {
-    if !input.auto_start && !input.create_paused {
+    if !input.auto_start && !input.create_paused && input.scheduled_at.is_none() {
         mgr.emit_event(ManagerEvent::IncomingBridgePrompt { input });
         return (StatusCode::ACCEPTED, Json(json!({ "status": "prompted" }))).into_response();
     }
@@ -141,6 +144,47 @@ async fn refresh_url_handler(
 ) -> impl IntoResponse {
     match mgr.refresh_url(&id, input).await {
         Ok(task) => (StatusCode::OK, Json(task)).into_response(),
+        Err(err) => map_service_error(err).into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ScheduleInput {
+    scheduled_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+async fn schedule_handler(
+    State(mgr): State<Arc<DownloadManager>>,
+    Path(id): Path<String>,
+    Json(input): Json<ScheduleInput>,
+) -> impl IntoResponse {
+    match mgr.schedule_task(&id, input.scheduled_at).await {
+        Ok(task) => Json(task).into_response(),
+        Err(err) => map_service_error(err).into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct GrabInput {
+    url: String,
+    #[serde(default)]
+    filters: Vec<String>,
+    #[serde(default = "default_grab_limit")]
+    limit: usize,
+}
+fn default_grab_limit() -> usize {
+    100
+}
+
+async fn grab_handler(
+    State(mgr): State<Arc<DownloadManager>>,
+    Json(input): Json<GrabInput>,
+) -> impl IntoResponse {
+    match mgr
+        .scan_site_links(&input.url, input.filters, input.limit)
+        .await
+    {
+        Ok(links) => Json(links).into_response(),
         Err(err) => map_service_error(err).into_response(),
     }
 }

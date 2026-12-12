@@ -36,6 +36,8 @@ pub struct AddVideoDownloadInput {
     pub dest_path: Option<String>,
     #[serde(default)]
     pub verify_sha256: bool,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
 }
 
 /// Persistent and live view of a managed download task.
@@ -65,11 +67,46 @@ pub struct TaskRecord {
     pub mirrors: Vec<String>,
     pub connections: usize,
     pub verify_sha256: bool,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
     pub sha256: Option<String>,
+    #[serde(default)]
+    pub hash_verified: bool,
+    #[serde(default)]
+    pub scheduled_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub extracted_path: Option<String>,
+    #[serde(default)]
+    pub extract_error: Option<String>,
     pub error_message: Option<String>,
     pub segments: Vec<SegmentSnapshot>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostAction {
+    #[default]
+    None,
+    Shutdown,
+    Sleep,
+    Hibernate,
+}
+
+impl PostAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Shutdown => "shutdown",
+            Self::Sleep => "sleep",
+            Self::Hibernate => "hibernate",
+        }
+    }
+}
+
+pub fn default_post_action_delay() -> u64 {
+    60
 }
 
 /// Application settings persisted in SQLite.
@@ -90,6 +127,16 @@ pub struct AppSettings {
     pub close_to_tray: bool,
     pub auto_resume_on_startup: bool,
     pub bridge_port: u16,
+    #[serde(default)]
+    pub post_action: PostAction,
+    #[serde(default = "default_post_action_delay")]
+    pub post_action_delay_secs: u64,
+    #[serde(default)]
+    pub clipboard_monitor: bool,
+    #[serde(default)]
+    pub auto_extract: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_complete: bool,
 }
 
 pub fn default_video_format() -> String {
@@ -113,6 +160,11 @@ impl Default for AppSettings {
             close_to_tray: true,
             auto_resume_on_startup: false,
             bridge_port: 17171,
+            post_action: PostAction::None,
+            post_action_delay_secs: default_post_action_delay(),
+            clipboard_monitor: false,
+            auto_extract: false,
+            notify_on_complete: true,
         }
     }
 }
@@ -130,10 +182,14 @@ pub struct AddDownloadInput {
     pub connections: Option<usize>,
     #[serde(default)]
     pub verify_sha256: bool,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
     #[serde(default = "default_true")]
     pub auto_start: bool,
     #[serde(default)]
     pub create_paused: bool,
+    #[serde(default)]
+    pub scheduled_at: Option<DateTime<Utc>>,
 }
 
 fn default_true() -> bool {
@@ -227,6 +283,15 @@ pub enum ManagerEvent {
     NetworkStatusChanged {
         online: bool,
     },
+    PostActionCountdown {
+        action: String,
+        seconds_remaining: u64,
+    },
+    PostActionCancelled {},
+    PostActionFinished {
+        action: String,
+        dry_run: bool,
+    },
     SettingsUpdated {
         settings: AppSettings,
     },
@@ -256,6 +321,11 @@ mod compatibility_tests {
         let partial: AppSettings = serde_json::from_str(r#"{"download_dir":"custom"}"#).unwrap();
         assert_eq!(partial.download_dir, "custom");
         assert_eq!(partial.max_concurrent_downloads, 3);
+        assert_eq!(settings.post_action, PostAction::None);
+        assert_eq!(settings.post_action_delay_secs, 60);
+        assert!(!settings.clipboard_monitor);
+        assert!(!settings.auto_extract);
+        assert!(settings.notify_on_complete);
     }
 
     #[test]
@@ -273,5 +343,16 @@ mod compatibility_tests {
         assert_eq!(task.kind, TaskKind::Http);
         assert!(task.source_meta.is_none());
         assert_eq!(task.downloaded_bytes, 42);
+        assert!(task.scheduled_at.is_none());
+        assert!(task.expected_sha256.is_none());
+        assert!(!task.hash_verified);
+        assert!(task.extracted_path.is_none());
+        assert!(task.extract_error.is_none());
+        let store = crate::db::TaskStore::open_in_memory().unwrap();
+        store.upsert_task(&task).unwrap();
+        assert_eq!(
+            store.get_task("legacy").unwrap().unwrap().downloaded_bytes,
+            42
+        );
     }
 }

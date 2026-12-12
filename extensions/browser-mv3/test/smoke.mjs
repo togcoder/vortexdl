@@ -138,7 +138,9 @@ assert.deepEqual(requests[0].body, {
 });
 pass("video endpoint success preserves format_id, Cookie, Referer, User-Agent, Authorization");
 
-for (const status of [404, 500]) {
+// Only a desktop that lacks the endpoint (404/405) justifies the /downloads fallback:
+// a 500 or timeout must be reported, otherwise the HTML page would be queued twice.
+for (const status of [404, 405]) {
   requests.length = 0;
   route = (req) => reply(req.path.endsWith("/video/download") ? status : 202, {});
   const result = await request("vortex_download_page_video", { url: videoUrl });
@@ -149,7 +151,17 @@ for (const status of [404, 500]) {
   assert.equal(requests[1].body.auto_start, true);
   assert.equal(requests[1].body.headers.Cookie, "sid=test-cookie");
 }
-pass("video 404 and 500 fall back to /downloads (202 accepted) with Vietnamese notice");
+pass("video 404/405 falls back to /downloads (202 accepted) with Vietnamese notice");
+
+for (const status of [500, 503]) {
+  requests.length = 0;
+  route = (req) => reply(req.path.endsWith("/video/download") ? status : 202, {});
+  const result = await request("vortex_download_page_video", { url: videoUrl });
+  assert.equal(result.ok, false);
+  assert.equal(result.fallback, false);
+  assert.deepEqual(requests.map((req) => req.path), ["/api/v1/video/download"]);
+}
+pass("video 500/503 reports the real bridge error without queueing the page as a link");
 
 requests.length = 0;
 assert.equal((await request("vortex_download_media", { url: "javascript:alert(1)" })).ok, false);

@@ -1,0 +1,29 @@
+PASS release WebView serves embedded UI {"url":"http://tauri.localhost/"}
+PASS new settings defaults
+PASS UI screenshot clipboard.png
+PASS clipboard Thêm opens URL modal
+PASS Add URL schedule and expected SHA fields
+PASS UI screenshot add-download.png
+PASS 20s schedule starts queued {"id":"598a84a0-1c00-430f-a0f2-703297d20728","scheduled_at":"2026-12-12T14:30:33.564Z"}
+PASS correct SHA verifies {"sha256":"cc8becb3897a2344ebb038e907f3ce98174fa31f4f3579d269e7f97f7255da0e"}
+PASS wrong SHA fails with expected/actual reason {"error":"SHA-256 không khớp (mong đợi 0000000000000000000000000000000000000000000000000000000000000000, nhận cc8becb3897a2344ebb038e907f3ce98174fa31f4f3579d269e7f97f7255da0e)"}
+PASS wrong-hash file preserved
+PASS ZIP auto extracts {"path":"C:\\Users\\COMPUTER\\AppData\\Local\\Temp\\vortex-utils-4b8fc149\\Downloads\\sample"}
+PASS schedule does not start early {"elapsed_ms":1740}
+PASS schedule PATCH cancels paused task
+PASS schedule cancellation leaves queued task Paused
+PASS grabber resolves relative links and dedupes {"links":["http://127.0.0.1:18773/sample.zip","http://127.0.0.1:18773/doc.pdf"]}
+PASS UI screenshot queue-scheduled.png
+PASS Settings UI contains all utility controls
+PASS UI screenshot settings.png
+PASS video modal expected SHA field
+PASS UI screenshot video-hash.png
+PASS grabber UI tab and format filters
+PASS UI screenshot grabber.png
+PASS grabber UI adds all selected links Paused
+PASS 20s schedule automatically completed {"elapsed_ms":20317}
+PASS UI screenshot queue-completed-countdown.png
+PASS real task rows show hash badges and extraction button
+PASS post action Huỷ removes banner, no power command executed
+PASS post action remains one shot after cancel
+ALL 28 CHECKS PASSED

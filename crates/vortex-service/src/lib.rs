@@ -4,6 +4,8 @@ pub mod db;
 pub mod manager;
 pub mod models;
 pub mod network;
+mod post_action;
+pub mod utilities;
 pub mod video;
 pub use video::{VideoFormat, VideoInfo, VideoToolStatus, VideoToolsProgress};
 
@@ -13,7 +15,7 @@ pub use db::{DbError, TaskStore};
 pub use manager::{DownloadManager, ServiceError};
 pub use models::{
     AddDownloadInput, AddVideoDownloadInput, AppSettings, BridgeStatus, CapturedMediaBatch,
-    CapturedMediaItem, InspectResult, ManagerEvent, RefreshUrlInput, TaskKind, TaskRecord,
-    VideoSourceMeta,
+    CapturedMediaItem, InspectResult, ManagerEvent, PostAction, RefreshUrlInput, TaskKind,
+    TaskRecord, VideoSourceMeta,
 };
 pub use network::{probe_outbound_local_ip, spawn_network_monitor};

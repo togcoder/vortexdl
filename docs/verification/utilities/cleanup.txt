@@ -1,0 +1,2 @@
+VortexDL/vortexdl-desktop remaining=0
+App data profile: C:\Users\COMPUTER\AppData\Local\Temp\vortex-utils-4b8fc149

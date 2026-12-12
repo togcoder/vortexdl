@@ -64,6 +64,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }),
             dest_path: None,
             verify_sha256: true,
+            expected_sha256: None,
         })
         .await?;
     println!("ADDED id={} kind={:?}", task.id, task.kind);

@@ -98,6 +98,7 @@ export interface AddVideoDownloadInput {
   source_meta?: VideoSourceMeta;
   dest_path?: string;
   verify_sha256?: boolean;
+  expected_sha256?: string;
 }
 
 export interface TaskRecord {
@@ -124,11 +125,18 @@ export interface TaskRecord {
   connections: number;
   verify_sha256: boolean;
   sha256: string | null;
+  expected_sha256: string | null;
+  hash_verified: boolean;
+  scheduled_at: string | null;
+  extracted_path: string | null;
+  extract_error: string | null;
   error_message: string | null;
   segments: SegmentSnapshot[];
   created_at: string;
   updated_at: string;
 }
+
+export type PostAction = "none" | "shutdown" | "sleep" | "hibernate";
 
 export interface AppSettings {
   ytdlp_path: string;
@@ -142,6 +150,11 @@ export interface AppSettings {
   close_to_tray: boolean;
   auto_resume_on_startup: boolean;
   bridge_port: number;
+  post_action: PostAction;
+  post_action_delay_secs: number;
+  clipboard_monitor: boolean;
+  auto_extract: boolean;
+  notify_on_complete: boolean;
 }
 
 export interface AddDownloadInput {
@@ -152,8 +165,10 @@ export interface AddDownloadInput {
   mirrors?: string[];
   connections?: number;
   verify_sha256?: boolean;
+  expected_sha256?: string;
   auto_start: boolean;
   create_paused?: boolean;
+  scheduled_at?: string | null;
 }
 
 export interface InspectResult {
@@ -196,4 +211,7 @@ export type ManagerEvent =
   | { type: "incoming_bridge_prompt"; input: AddDownloadInput }
   | { type: "media_captured"; item: CapturedMediaItem }
   | { type: "network_status_changed"; online: boolean }
+  | { type: "post_action_countdown"; action: PostAction; seconds_remaining: number }
+  | { type: "post_action_cancelled" }
+  | { type: "post_action_finished"; action: PostAction; dry_run: boolean }
   | { type: "settings_updated"; settings: AppSettings };
