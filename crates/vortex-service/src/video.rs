@@ -82,6 +82,30 @@ pub struct VideoFormat {
     pub is_best: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaylistEntry {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub duration_secs: Option<f64>,
+    pub thumbnail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaylistInfo {
+    pub title: String,
+    pub webpage_url: String,
+    pub extractor: Option<String>,
+    pub entries: Vec<PlaylistEntry>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VideoRunOptions<'a> {
+    pub proxy_url: Option<&'a str>,
+    pub subtitles: bool,
+    pub audio_only_mp3: bool,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VideoProgress {
     pub downloaded: u64,
@@ -416,10 +440,36 @@ pub fn parse_video_info(value: &Value, fallback_url: &str) -> Result<VideoInfo, 
     })
 }
 
+pub fn is_transient_video_network_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    [
+        "getaddrinfo",
+        "timed out",
+        "connectionreset",
+        "connection reset",
+        "connectionrefused",
+        "connection refused",
+        "remotedisconnected",
+        "nameresolutionerror",
+        "temporary failure in name resolution",
+        "network is unreachable",
+        "incompleteread",
+        "eof occurred in violation of protocol",
+        "unable to download webpage",
+        "unable to download video data",
+        "transport error",
+        "broken pipe",
+        "ssl: unexpected_eof",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 pub async fn inspect_video(
     tools: &VideoTools,
     url: &str,
     headers: &HashMap<String, String>,
+    proxy_url: Option<&str>,
 ) -> Result<VideoInfo, VideoError> {
     validate_video_input(url, headers)?;
     let ytdlp = tools.ytdlp.as_ref().ok_or_else(|| {
@@ -438,6 +488,9 @@ pub async fn inspect_video(
         "--socket-timeout",
         "30",
     ]);
+    if let Some(proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        command.arg("--proxy").arg(proxy);
+    }
     add_headers(&mut command, headers);
     command.arg("--").arg(url);
     let output = tokio::time::timeout(Duration::from_secs(120), command.output())
@@ -452,6 +505,111 @@ pub async fn inspect_video(
         return Err(VideoError::Message(tail_text(&output.stderr, 4096)));
     }
     parse_video_info(&serde_json::from_slice(&output.stdout)?, url)
+}
+
+pub fn parse_playlist_info(
+    value: &Value,
+    fallback_url: &str,
+    limit: usize,
+) -> Result<PlaylistInfo, VideoError> {
+    let string = |obj: &Value, key: &str| {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let title = string(value, "title").unwrap_or_else(|| "Playlist".to_owned());
+    let webpage_url = string(value, "webpage_url").unwrap_or_else(|| fallback_url.to_owned());
+    let extractor = string(value, "extractor");
+    let raw_entries = value
+        .get("entries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            VideoError::Message("Liên kết này không phải danh sách phát (playlist).".into())
+        })?;
+
+    let mut entries = Vec::new();
+    for (idx, item) in raw_entries.iter().take(limit.clamp(1, 200)).enumerate() {
+        let id = string(item, "id").unwrap_or_else(|| format!("{}", idx + 1));
+        let item_title = string(item, "title").unwrap_or_else(|| format!("Video #{}", idx + 1));
+        let raw_url = string(item, "webpage_url").or_else(|| string(item, "url"));
+        let resolved_url = match raw_url {
+            Some(u) if u.starts_with("http://") || u.starts_with("https://") => u,
+            Some(u) if string(item, "ie_key").as_deref() == Some("Youtube") => {
+                format!("https://www.youtube.com/watch?v={u}")
+            }
+            _ if string(item, "ie_key").as_deref() == Some("Youtube") => {
+                format!("https://www.youtube.com/watch?v={id}")
+            }
+            Some(u) => u,
+            None => continue,
+        };
+        let thumb = string(item, "thumbnail").or_else(|| {
+            item.get("thumbnails")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.last())
+                .and_then(|t| string(t, "url"))
+        });
+        entries.push(PlaylistEntry {
+            id,
+            title: item_title,
+            url: resolved_url,
+            duration_secs: item.get("duration").and_then(Value::as_f64),
+            thumbnail: thumb,
+        });
+    }
+    if entries.is_empty() {
+        return Err(VideoError::Message(
+            "Không tìm thấy video hợp lệ nào trong playlist.".into(),
+        ));
+    }
+    Ok(PlaylistInfo {
+        title,
+        webpage_url,
+        extractor,
+        entries,
+    })
+}
+
+pub async fn inspect_playlist(
+    tools: &VideoTools,
+    url: &str,
+    headers: &HashMap<String, String>,
+    proxy_url: Option<&str>,
+    limit: usize,
+) -> Result<PlaylistInfo, VideoError> {
+    validate_video_input(url, headers)?;
+    let ytdlp = tools.ytdlp.as_ref().ok_or_else(|| {
+        VideoError::Message(
+            "Chưa có yt-dlp. Bấm ‘Tải công cụ’ trong Cài đặt hoặc cửa sổ Tải video.".into(),
+        )
+    })?;
+    let mut command = tool_command(ytdlp);
+    command.args([
+        "--ignore-config",
+        "--encoding",
+        "utf-8",
+        "--flat-playlist",
+        "-J",
+        "--no-warnings",
+        "--socket-timeout",
+        "30",
+        "--playlist-end",
+    ]);
+    command.arg(limit.clamp(1, 200).to_string());
+    if let Some(proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        command.arg("--proxy").arg(proxy);
+    }
+    add_headers(&mut command, headers);
+    command.arg("--").arg(url);
+    let output = tokio::time::timeout(Duration::from_secs(120), command.output())
+        .await
+        .map_err(|_| VideoError::Message("Quét playlist quá 120 giây.".into()))??;
+    if !output.status.success() {
+        return Err(VideoError::Message(tail_text(&output.stderr, 4096)));
+    }
+    parse_playlist_info(&serde_json::from_slice(&output.stdout)?, url, limit)
 }
 
 pub fn parse_progress_line(line: &str) -> Option<VideoProgress> {
@@ -487,6 +645,7 @@ pub async fn run_video_download<F>(
     format_id: &str,
     dest_template: &Path,
     extra_args: &[String],
+    options: &VideoRunOptions<'_>,
     cancel: CancellationToken,
     on_progress: F,
 ) -> Result<VideoOutcome, VideoError>
@@ -509,24 +668,50 @@ where
         "--no-playlist",
         "--continue",
         "--no-simulate",
+        "--retries",
+        "10",
+        "--fragment-retries",
+        "10",
+        "--retry-sleep",
+        "2",
         "--progress",
         "--progress-delta",
         "0.25",
         "--progress-template",
         "download:VORTEX %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.speed)s",
         "-f",
-        format_id,
+        if options.audio_only_mp3 {
+            "bestaudio/best"
+        } else {
+            format_id
+        },
         "-o",
     ]);
-    command.arg(dest_template).args([
-        "--merge-output-format",
-        "mp4",
+    command.arg(dest_template);
+    if options.audio_only_mp3 {
+        command.args(["-x", "--audio-format", "mp3", "--audio-quality", "0"]);
+    } else {
+        command.args(["--merge-output-format", "mp4"]);
+        if options.subtitles {
+            command.args([
+                "--write-subs",
+                "--write-auto-subs",
+                "--sub-langs",
+                "vi.*,en.*",
+                "--embed-subs",
+            ]);
+        }
+    }
+    command.args([
         "--print",
         "after_move:VORTEXFILE %(filepath)s",
         "--no-warnings",
         "--socket-timeout",
         "30",
     ]);
+    if let Some(proxy) = options.proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        command.arg("--proxy").arg(proxy);
+    }
     if let Some(ffmpeg) = &tools.ffmpeg {
         command.arg("--ffmpeg-location").arg(ffmpeg);
     }
@@ -679,5 +864,36 @@ mod tests {
         assert!(validate_pe_header(b"MZ\x90\x00").is_ok());
         assert!(validate_pe_header(b"<html>error</html>").is_err());
         assert!(validate_pe_header(b"").is_err());
+    }
+
+    #[test]
+    fn detects_transient_ytdlp_network_errors() {
+        assert!(is_transient_video_network_error(
+            "ERROR: [youtube] xyz: Unable to download webpage: <urlopen error [Errno 11001] getaddrinfo failed>"
+        ));
+        assert!(is_transient_video_network_error(
+            "ERROR: ConnectionResetError: [WinError 10054] An existing connection was forcibly closed"
+        ));
+        assert!(!is_transient_video_network_error(
+            "ERROR: [youtube] xyz: Video unavailable. This video is private."
+        ));
+    }
+
+    #[test]
+    fn parses_flat_playlist_entries_and_resolves_youtube_ids() {
+        let sample = serde_json::json!({
+            "title": "Khoa hoc Rust",
+            "webpage_url": "https://www.youtube.com/playlist?list=PL123",
+            "extractor": "youtube:tab",
+            "entries": [
+                {"id": "abc111", "title": "Bai 1", "url": "abc111", "ie_key": "Youtube", "duration": 120.0},
+                {"id": "def222", "title": "Bai 2", "webpage_url": "https://www.youtube.com/watch?v=def222", "duration": 240.0}
+            ]
+        });
+        let pl = parse_playlist_info(&sample, "https://www.youtube.com/playlist?list=PL123", 50).unwrap();
+        assert_eq!(pl.title, "Khoa hoc Rust");
+        assert_eq!(pl.entries.len(), 2);
+        assert_eq!(pl.entries[0].url, "https://www.youtube.com/watch?v=abc111");
+        assert_eq!(pl.entries[1].url, "https://www.youtube.com/watch?v=def222");
     }
 }

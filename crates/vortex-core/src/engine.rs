@@ -95,43 +95,64 @@ impl DownloadRequest {
 /// Resilient multi-connection HTTP/HTTPS download engine.
 pub struct HttpEngine {
     client: Client,
+    client_cfg: HttpClientConfig,
     policy: ResiliencePolicy,
+}
+
+fn build_http_client(client_cfg: &HttpClientConfig) -> Result<Client, VortexError> {
+    // Byte-range downloads require a byte-exact wire representation. Transparent
+    // decompression (or advertising gzip/br/deflate) corrupts offsets: a CDN that answers
+    // `Range: bytes=a-b` with `Content-Encoding: gzip` makes the decoded body length differ
+    // from Content-Range/Content-Length, which used to surface as "error decoding response
+    // body" and an endless WaitingForNetwork loop. Force `Accept-Encoding: identity` and
+    // disable reqwest's automatic decoding so every byte written to `.part` is a byte of
+    // the original file.
+    let mut default_headers = HeaderMap::new();
+    default_headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+
+    let mut builder = Client::builder()
+        .user_agent(&client_cfg.user_agent)
+        .connect_timeout(client_cfg.connect_timeout)
+        .read_timeout(client_cfg.read_timeout)
+        .default_headers(default_headers)
+        .no_gzip()
+        .no_brotli()
+        .no_deflate();
+
+    if client_cfg.no_proxy {
+        builder = builder.no_proxy();
+    } else if let Some(proxy_url) = client_cfg
+        .proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let proxy = reqwest::Proxy::all(proxy_url)
+            .map_err(|e| VortexError::InvalidInput(format!("invalid proxy '{proxy_url}': {e}")))?;
+        builder = builder.proxy(proxy);
+    }
+
+    if let Some(ca_path) = std::env::var_os("SSL_CERT_FILE") {
+        if let Ok(pem) = std::fs::read(&ca_path) {
+            if let Ok(cert) = reqwest::Certificate::from_pem(&pem) {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+    }
+
+    builder
+        .build()
+        .map_err(|e| VortexError::InvalidInput(format!("failed to build HTTP client: {e}")))
 }
 
 impl HttpEngine {
     pub fn new(client_cfg: HttpClientConfig, policy: ResiliencePolicy) -> Result<Self, VortexError> {
-        // Byte-range downloads require a byte-exact wire representation. Transparent
-        // decompression (or advertising gzip/br/deflate) corrupts offsets: a CDN that answers
-        // `Range: bytes=a-b` with `Content-Encoding: gzip` makes the decoded body length differ
-        // from Content-Range/Content-Length, which used to surface as "error decoding response
-        // body" and an endless WaitingForNetwork loop. Force `Accept-Encoding: identity` and
-        // disable reqwest's automatic decoding so every byte written to `.part` is a byte of
-        // the original file.
-        let mut default_headers = HeaderMap::new();
-        default_headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-
-        let mut builder = Client::builder()
-            .user_agent(&client_cfg.user_agent)
-            .connect_timeout(client_cfg.connect_timeout)
-            .read_timeout(client_cfg.read_timeout)
-            .default_headers(default_headers)
-            .no_gzip()
-            .no_brotli()
-            .no_deflate();
-
-        if client_cfg.no_proxy {
-            builder = builder.no_proxy();
-        } else if let Some(proxy_url) = client_cfg.proxy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let proxy = reqwest::Proxy::all(proxy_url)
-                .map_err(|e| VortexError::InvalidInput(format!("invalid proxy '{proxy_url}': {e}")))?;
-            builder = builder.proxy(proxy);
-        }
-
-        let client = builder
-            .build()
-            .map_err(|e| VortexError::InvalidInput(format!("failed to build HTTP client: {e}")))?;
-
-        Ok(Self { client, policy })
+        let client = build_http_client(&client_cfg)?;
+        Ok(Self {
+            client,
+            client_cfg,
+            policy,
+        })
     }
 
     pub fn policy(&self) -> &ResiliencePolicy {
@@ -146,7 +167,22 @@ impl HttpEngine {
         cancel: &CancellationToken,
         events: Option<&broadcast::Sender<DownloadEvent>>,
     ) -> Result<RemoteFile, VortexError> {
-        match self.probe_internal(url, headers, cancel, None, events).await? {
+        self.probe_with_wakeup(url, headers, cancel, None, events).await
+    }
+
+    /// Probes the remote URL with automatic retry, optional instant network wakeup, and live events.
+    pub async fn probe_with_wakeup(
+        &self,
+        url: &str,
+        headers: &HeaderMap,
+        cancel: &CancellationToken,
+        wakeup: Option<&Arc<Notify>>,
+        events: Option<&broadcast::Sender<DownloadEvent>>,
+    ) -> Result<RemoteFile, VortexError> {
+        match self
+            .probe_internal(url, headers, cancel, wakeup, events)
+            .await?
+        {
             ProbeOutcome::Ready(remote) => Ok(remote),
             ProbeOutcome::NeedsRefresh { status, reason } => Err(VortexError::FatalHttp {
                 status,
@@ -380,8 +416,17 @@ impl HttpEngine {
         let num_workers = req.connections.clamp(1, 64).min(initial_ranges.len().max(1));
         let abort_token = cancel.child_token();
 
+        // Give each worker its own HTTP client pool so multi-connection downloads open
+        // independent TCP sockets even when the server negotiates HTTP/2 ALPN.
+        let mut worker_clients = Vec::with_capacity(num_workers);
+        for _ in 0..num_workers {
+            worker_clients.push(
+                build_http_client(&self.client_cfg).unwrap_or_else(|_| self.client.clone()),
+            );
+        }
+
         let shared = Arc::new(SharedTransfer {
-            client: self.client.clone(),
+            worker_clients,
             urls,
             original_url: req.url.clone(),
             headers: req.headers.clone(),
@@ -806,7 +851,7 @@ struct AttemptFault {
 }
 
 struct SharedTransfer {
-    client: Client,
+    worker_clients: Vec<Client>,
     urls: Vec<String>,
     original_url: String,
     headers: HeaderMap,
@@ -908,7 +953,7 @@ async fn worker_loop(shared: Arc<SharedTransfer>, worker_id: usize) {
         }
 
         let url = &shared.urls[url_idx % shared.urls.len()];
-        let outcome = fetch_segment(&shared, url, &seg, pos_before, end).await;
+        let outcome = fetch_segment(&shared, worker_id, url, &seg, pos_before, end).await;
         let progressed = seg.range().0 > pos_before;
 
         if progressed {
@@ -1059,13 +1104,14 @@ impl Drop for LiveTransferGuard<'_> {
 
 async fn fetch_segment(
     shared: &SharedTransfer,
+    worker_id: usize,
     url: &str,
     seg: &Segment,
     pos: u64,
     end: u64,
 ) -> Result<(), AttemptFault> {
-    let resp = shared
-        .client
+    let client = &shared.worker_clients[worker_id % shared.worker_clients.len()];
+    let resp = client
         .get(url)
         .headers(shared.headers.clone())
         .header(RANGE, format!("bytes={pos}-{}", end - 1))
@@ -1422,17 +1468,63 @@ fn valid_content_range(value: &str, start: u64, end: u64, expected_total: u64) -
     true
 }
 
+fn sanitize_header_basename(raw: &str) -> Option<String> {
+    let basename = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw)
+        .trim_matches(['"', '\'', ' ']);
+    if basename.is_empty() {
+        None
+    } else {
+        Some(basename.to_string())
+    }
+}
+
 fn parse_content_disposition_filename(headers: &HeaderMap) -> Option<String> {
     let raw = header_str(headers, CONTENT_DISPOSITION)?;
+    let mut fallback: Option<String> = None;
+
     for part in raw.split(';').map(str::trim) {
-        if let Some(rest) = part.strip_prefix("filename=") {
-            let clean = rest.trim_matches('"').trim_matches('\'').trim();
-            if !clean.is_empty() {
-                return Some(clean.to_string());
+        let Some((key, val)) = part.split_once('=') else {
+            continue;
+        };
+        let key_lower = key.trim().to_ascii_lowercase();
+        let val = val.trim();
+
+        if key_lower == "filename*" {
+            let unquoted = val.trim_matches(['"', '\'']);
+            // RFC 5987 format: charset'lang'percent-encoded-value
+            if let Some((_, rest)) = unquoted.split_once('\'') {
+                let encoded = rest
+                    .split_once('\'')
+                    .map(|(_, v)| v)
+                    .unwrap_or(rest);
+                let decoded = percent_encoding::percent_decode_str(encoded)
+                    .decode_utf8_lossy()
+                    .into_owned();
+                if let Some(clean) = sanitize_header_basename(&decoded) {
+                    return Some(clean);
+                }
+            } else {
+                let decoded = percent_encoding::percent_decode_str(unquoted)
+                    .decode_utf8_lossy()
+                    .into_owned();
+                if let Some(clean) = sanitize_header_basename(&decoded) {
+                    return Some(clean);
+                }
             }
+        } else if key_lower == "filename" && fallback.is_none() {
+            let unquoted = val
+                .trim_matches(['"', '\''])
+                .replace("\\\"", "\"");
+            let decoded = percent_encoding::percent_decode_str(&unquoted)
+                .decode_utf8_lossy()
+                .into_owned();
+            fallback = sanitize_header_basename(&decoded);
         }
     }
-    None
+    fallback
 }
 
 fn filename_from_url(raw_url: &str) -> Option<String> {
@@ -1441,7 +1533,10 @@ fn filename_from_url(raw_url: &str) -> Option<String> {
     if seg.is_empty() {
         None
     } else {
-        Some(seg.to_string())
+        let decoded = percent_encoding::percent_decode_str(seg)
+            .decode_utf8_lossy()
+            .into_owned();
+        sanitize_header_basename(&decoded)
     }
 }
 
@@ -1455,5 +1550,39 @@ mod tests {
         assert!(valid_content_range("bytes 50-99/1000", 50, 100, 1000));
         assert!(!valid_content_range("bytes 0-99/999", 0, 100, 1000));
         assert!(!valid_content_range("bytes 10-99/1000", 0, 100, 1000));
+    }
+
+    #[test]
+    fn parses_rfc5987_utf8_and_case_insensitive_content_disposition() {
+        let mut h1 = HeaderMap::new();
+        h1.insert(
+            CONTENT_DISPOSITION,
+            HeaderValue::from_static(
+                "attachment; FILENAME=\"fallback.bin\"; filename*=UTF-8''B%C3%A0i%20t%E1%BA%ADp.pdf",
+            ),
+        );
+        assert_eq!(
+            parse_content_disposition_filename(&h1).as_deref(),
+            Some("Bài tập.pdf")
+        );
+
+        let mut h2 = HeaderMap::new();
+        h2.insert(
+            CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment; FILENAME=\"../../evil/Report 2026.zip\""),
+        );
+        assert_eq!(
+            parse_content_disposition_filename(&h2).as_deref(),
+            Some("Report 2026.zip")
+        );
+    }
+
+    #[test]
+    fn decodes_percent_encoded_url_filename() {
+        assert_eq!(
+            filename_from_url("https://example.com/files/B%C3%A0i%20t%E1%BA%ADp%201.pdf?dl=1")
+                .as_deref(),
+            Some("Bài tập 1.pdf")
+        );
     }
 }

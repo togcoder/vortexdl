@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { Trash2, X } from "lucide-react";
 import { postActionLabel } from "./utils/utilities";
 import { api } from "./api";
 import { AddDownloadModal } from "./components/AddDownloadModal";
@@ -34,7 +35,16 @@ const DEFAULT_SETTINGS: AppSettings = {
   bridge_port: 17171,
   post_action: "none", post_action_delay_secs: 60,
   clipboard_monitor: false, auto_extract: false, notify_on_complete: true,
+  proxy_url: "",
 };
+
+const VIDEO_PAGE_RE =
+  /^https?:\/\/([^/]*\.)?(youtube\.com|youtu\.be|tiktok\.com|bilibili\.com|twitch\.tv|vimeo\.com|dailymotion\.com|x\.com|twitter\.com|facebook\.com|fb\.watch)\//i;
+
+function extractDroppedHttpUrl(raw: string): string | null {
+  const m = raw.trim().match(/https?:\/\/[^\s"'<>]+/i);
+  return m ? m[0] : null;
+}
 
 export const App: React.FC = () => {
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
@@ -49,18 +59,24 @@ export const App: React.FC = () => {
   const [filter, setFilter] = useState<CategoryFilter>("all");
   const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [theme, setTheme] = useState<"dark" | "light">("dark");
+  const [theme, setTheme] = useState<"dark" | "light">(() =>
+    localStorage.getItem("vortexdl_theme") === "light" ? "light" : "dark"
+  );
 
   const [addPrompt, setAddPrompt] = useState<Partial<AddDownloadInput> | null>(null);
   const [showAdd, setShowAdd] = useState(false);
   const [showVideo, setShowVideo] = useState(false);
+  const [videoInitialUrl, setVideoInitialUrl] = useState<string | null>(null);
   const [showBatch, setShowBatch] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [showCaptured, setShowCaptured] = useState(false);
   const [refreshTask, setRefreshTask] = useState<TaskRecord | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<TaskRecord | null>(null);
+  const [dragActive, setDragActive] = useState(false);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
+    localStorage.setItem("vortexdl_theme", theme);
   }, [theme]);
 
   useEffect(() => {
@@ -151,6 +167,21 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  const openUrlSmart = (rawUrl: string) => {
+    const clean = extractDroppedHttpUrl(rawUrl);
+    if (!clean) return;
+    if (VIDEO_PAGE_RE.test(clean)) {
+      setVideoInitialUrl(clean);
+      setShowVideo(true);
+    } else {
+      setAddPrompt({ url: clean });
+      setShowAdd(true);
+    }
+  };
+
+  const anyModalOpen =
+    showAdd || showVideo || showBatch || showSettings || showCaptured || !!refreshTask || !!deleteTarget;
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
@@ -159,9 +190,25 @@ export const App: React.FC = () => {
         setShowAdd(true);
       }
     };
+    const onPaste = (e: ClipboardEvent) => {
+      if (anyModalOpen) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) {
+        return;
+      }
+      const text = e.clipboardData?.getData("text/plain") ?? "";
+      if (extractDroppedHttpUrl(text)) {
+        e.preventDefault();
+        openUrlSmart(text);
+      }
+    };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+    window.addEventListener("paste", onPaste);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("paste", onPaste);
+    };
+  }, [anyModalOpen]);
 
   const runAction = async (action: () => Promise<unknown>) => {
     try { await action(); } catch (error) { setNotice(String(error)); }
@@ -193,7 +240,30 @@ export const App: React.FC = () => {
   );
 
   return (
-    <div className="app-shell">
+    <div
+      className="app-shell"
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes("text/uri-list") || e.dataTransfer.types.includes("text/plain")) {
+          e.preventDefault();
+          setDragActive(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+        setDragActive(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragActive(false);
+        const raw = e.dataTransfer.getData("text/uri-list") || e.dataTransfer.getData("text/plain");
+        if (raw) openUrlSmart(raw);
+      }}
+    >
+      {dragActive && (
+        <div className="drop-overlay">
+          <div>Thả đường dẫn vào đây để thêm vào VortexDL</div>
+        </div>
+      )}
       <Sidebar
         tasks={tasks}
         filter={filter}
@@ -219,7 +289,10 @@ export const App: React.FC = () => {
             setAddPrompt(null);
             setShowAdd(true);
           }}
-          onOpenVideo={() => setShowVideo(true)}
+          onOpenVideo={() => {
+            setVideoInitialUrl(null);
+            setShowVideo(true);
+          }}
           onOpenBatch={() => setShowBatch(true)}
           onResumeAll={() => api.resumeAll()}
           onPauseAll={() => api.pauseAll()}
@@ -253,7 +326,10 @@ export const App: React.FC = () => {
           onRefresh={(task) => setRefreshTask(task)}
           onOpenFile={(path) => api.openDownloadedFile(path)}
           onShowInFolder={(path) => api.showInFolder(path)}
-          onDelete={(id) => api.removeTask(id, false)}
+          onDelete={(id) => {
+            const target = tasks.find((t) => t.id === id) ?? null;
+            setDeleteTarget(target);
+          }}
           onCancelSchedule={(id) => runAction(() => api.scheduleTask(id, null))}
           onOpenAdd={() => {
             setAddPrompt(null);
@@ -281,8 +357,68 @@ export const App: React.FC = () => {
       )}
 
       {showVideo && (
-        <VideoDownloadModal settings={settings} onClose={() => setShowVideo(false)}
-          onSubmit={async (input) => { await api.addVideoDownload(input); }} />
+        <VideoDownloadModal
+          initialUrl={videoInitialUrl ?? undefined}
+          settings={settings}
+          onClose={() => {
+            setShowVideo(false);
+            setVideoInitialUrl(null);
+          }}
+          onSubmit={async (input) => {
+            await api.addVideoDownload(input);
+          }}
+          onSubmitPlaylist={async (items) => {
+            await api.addPlaylistDownloads(items);
+          }}
+        />
+      )}
+
+      {deleteTarget && (
+        <div className="modal-backdrop" onClick={() => setDeleteTarget(null)}>
+          <div className="modal" style={{ width: "min(440px, 100%)" }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <Trash2 size={15} /> Xoá tác vụ tải xuống
+              </span>
+              <button className="btn btn-icon" onClick={() => setDeleteTarget(null)}>
+                <X size={14} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <div>
+                Bạn muốn xoá <strong>{deleteTarget.filename}</strong> khỏi danh sách?
+              </div>
+              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                Chọn <strong>Xoá kèm file</strong> nếu muốn dọn luôn file đã tải hoặc file tạm `.part` trên ổ đĩa.
+              </div>
+            </div>
+            <div className="modal-footer">
+              <button className="btn" onClick={() => setDeleteTarget(null)}>
+                Huỷ
+              </button>
+              <button
+                className="btn"
+                onClick={async () => {
+                  const id = deleteTarget.id;
+                  setDeleteTarget(null);
+                  await runAction(() => api.removeTask(id, false));
+                }}
+              >
+                Chỉ xoá khỏi danh sách
+              </button>
+              <button
+                className="btn btn-danger"
+                onClick={async () => {
+                  const id = deleteTarget.id;
+                  setDeleteTarget(null);
+                  await runAction(() => api.removeTask(id, true));
+                }}
+              >
+                Xoá kèm file trên ổ đĩa
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {refreshTask && (

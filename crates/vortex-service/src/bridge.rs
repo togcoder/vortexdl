@@ -4,9 +4,10 @@ use crate::models::{
     ManagerEvent, RefreshUrlInput, TaskRecord,
 };
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::extract::{Path, Request, State};
+use axum::http::{header, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch};
 use axum::{Json, Router};
 use serde_json::json;
@@ -15,11 +16,56 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 pub struct BridgeHandle {
     pub local_addr: SocketAddr,
     pub join_handle: JoinHandle<()>,
+}
+
+/// Validates that an incoming `Origin` header belongs to a browser extension, Tauri WebView,
+/// or local loopback development server—blocking arbitrary public websites from hitting the local bridge.
+pub fn is_allowed_bridge_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("chrome-extension://")
+        || lower.starts_with("moz-extension://")
+        || lower.starts_with("edge-extension://")
+        || lower.starts_with("safari-web-extension://")
+        || lower.starts_with("tauri://")
+    {
+        return true;
+    }
+    if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+        if matches!(parsed.scheme(), "http" | "https") {
+            if let Some(host) = parsed.host_str() {
+                return matches!(
+                    host.to_ascii_lowercase().as_str(),
+                    "localhost" | "127.0.0.1" | "[::1]" | "tauri.localhost"
+                );
+            }
+        }
+    }
+    false
+}
+
+async fn origin_guard(req: Request, next: Next) -> Response {
+    if let Some(origin_val) = req.headers().get(header::ORIGIN) {
+        let allowed = origin_val
+            .to_str()
+            .is_ok_and(is_allowed_bridge_origin);
+        if !allowed {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "origin not allowed on local VortexDL bridge" })),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
 }
 
 /// Starts the Local HTTP + WebSocket Bridge bound strictly to `127.0.0.1:<port>`.
@@ -34,9 +80,17 @@ pub async fn start_bridge(
     manager.spawn_scheduler(shutdown.clone());
 
     let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_origin(AllowOrigin::predicate(|origin, _| {
+            origin.to_str().is_ok_and(is_allowed_bridge_origin)
+        }))
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
 
     let app = Router::new()
         .route("/api/v1/health", get(health_handler))
@@ -59,8 +113,13 @@ pub async fn start_bridge(
             "/api/v1/video/inspect",
             axum::routing::post(inspect_video_handler),
         )
+        .route(
+            "/api/v1/video/playlist",
+            axum::routing::post(inspect_playlist_handler),
+        )
         .route("/api/v1/video/tools", get(video_tools_handler))
         .route("/api/v1/events", get(ws_events_handler))
+        .layer(middleware::from_fn(origin_guard))
         .layer(cors)
         .with_state(manager.clone());
 
@@ -126,6 +185,32 @@ async fn inspect_video_handler(
     Json(input): Json<VideoInspectInput>,
 ) -> impl IntoResponse {
     match mgr.inspect_video_url(&input.url, &input.headers).await {
+        Ok(info) => Json(info).into_response(),
+        Err(err) => map_service_error(err).into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct PlaylistInspectInput {
+    url: String,
+    #[serde(default)]
+    headers: std::collections::HashMap<String, String>,
+    #[serde(default = "default_playlist_limit")]
+    limit: usize,
+}
+
+fn default_playlist_limit() -> usize {
+    100
+}
+
+async fn inspect_playlist_handler(
+    State(mgr): State<Arc<DownloadManager>>,
+    Json(input): Json<PlaylistInspectInput>,
+) -> impl IntoResponse {
+    match mgr
+        .inspect_playlist_url(&input.url, &input.headers, input.limit)
+        .await
+    {
         Ok(info) => Json(info).into_response(),
         Err(err) => map_service_error(err).into_response(),
     }

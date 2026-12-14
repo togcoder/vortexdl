@@ -41,10 +41,10 @@ Mỗi phase có tiêu chí **"Done when"** rõ ràng để có thể sử dụng
 ## Phase 4: Video/Stream Pipeline (`yt-dlp` + `ffmpeg`) & Power Utilities
 - **Mục tiêu:** Phủ kín toàn bộ tiện ích nâng cao mà người dùng IDM & power user cần.
 - **Hạng mục:**
-  - [x] Tích hợp `yt-dlp` + `ffmpeg`: tự tải công cụ, metadata/thumbnail, chọn format, tải từng video/HLS/DASH không DRM, tự mux audio+video, progress/pause/resume, dùng chung hàng đợi và bridge.
-  - [ ] Mở rộng playlist, phụ đề, tùy chọn `N_m3u8DL-RE` và hỗ trợ nâng cao 4K/HDR theo từng nguồn.
-  - **Batch Wildcard Downloader** (`https://example.com/ep-[01..24].mp4`) + **Site/Gallery Grabber** (quét toàn bộ ảnh/video/file theo bộ lọc từ một trang).
-  - **Queue & Scheduler:** Hàng đợi đa luồng, hẹn giờ tải đêm, giới hạn băng thông theo lịch, tự kiểm tra SHA-256/MD5, giải nén `.zip`/`.7z`, tự động Sleep/Shutdown Windows sau khi xong hàng đợi.
+  - [x] Tích hợp `yt-dlp` + `ffmpeg`: tự tải công cụ, metadata/thumbnail, chọn format, tải video/HLS/DASH không DRM, tự mux audio+video, progress/pause/resume, phụ đề (`vi/en`), trích xuất MP3, quét **Playlist**, và **Tier-0 auto-resume (`WaitingForNetwork`)** khi rớt mạng giữa chừng.
+  - [x] **Batch Wildcard Downloader** (`https://example.com/ep-[01..24].mp4`) + **Site/Gallery Grabber** (quét HTML tĩnh) + **Mirror URLs dự phòng** + **Proxy HTTP/SOCKS5**.
+  - [x] **Queue & Scheduler:** Hẹn giờ tải, kiểm tra SHA-256 mong đợi, tự giải nén `.zip`, thông báo Windows, và tự động Sleep/Shutdown/Hibernate Windows khi xong hàng đợi.
+  - [ ] Hỗ trợ nâng cao `N_m3u8DL-RE` chuyên biệt cho stream trực tiếp & HDR.
 - **Done when:** Tải trọn bộ playlist/HLS stream và chạy được lịch tải qua đêm có kiểm tra hash + tắt máy.
 
 ---

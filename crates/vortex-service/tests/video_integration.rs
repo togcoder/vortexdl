@@ -111,6 +111,8 @@ async fn video_rejects_invalid_url_and_header_before_enqueue() {
                 dest_path: None,
                 verify_sha256: false,
                 expected_sha256: None,
+                subtitles: false,
+                audio_only_mp3: false,
             })
             .await
             .is_err());
@@ -127,6 +129,8 @@ async fn video_rejects_invalid_url_and_header_before_enqueue() {
             dest_path: None,
             verify_sha256: false,
             expected_sha256: None,
+            subtitles: false,
+            audio_only_mp3: false,
         })
         .await
         .is_err());

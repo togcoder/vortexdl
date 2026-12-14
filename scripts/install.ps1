@@ -1,4 +1,4 @@
-# VortexDL — install the built app for the current user
+﻿# VortexDL — install the built app for the current user
 #
 # The app is not a portable one-file binary: it keeps its SQLite database in
 # %APPDATA%\dev.togcoder.vortexdl and downloads into <Downloads>\VortexDL, so
@@ -28,8 +28,8 @@ $installedExe = Join-Path $installDir 'VortexDL.exe'
 Write-Host "==> Installing VortexDL to $installDir" -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 
-# Stop a running instance so the .exe is not locked.
-Get-Process vortexdl-desktop -ErrorAction SilentlyContinue | Stop-Process -Force
+# Stop a running instance (installed VortexDL.exe or dev vortexdl-desktop.exe) so the .exe is not locked.
+Get-Process VortexDL, vortexdl-desktop -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 400
 Copy-Item -Force $sourceExe $installedExe
 
@@ -57,7 +57,7 @@ $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Vorte
 New-Item -Path $uninstallKey -Force | Out-Null
 $dword = [Microsoft.Win32.RegistryValueKind]::DWord
 Set-ItemProperty -Path $uninstallKey -Name 'DisplayName'     -Value 'VortexDL'
-Set-ItemProperty -Path $uninstallKey -Name 'DisplayVersion'  -Value '0.2.0'
+Set-ItemProperty -Path $uninstallKey -Name 'DisplayVersion'  -Value '0.3.0'
 Set-ItemProperty -Path $uninstallKey -Name 'Publisher'       -Value 'togcoder'
 Set-ItemProperty -Path $uninstallKey -Name 'InstallLocation' -Value $installDir
 Set-ItemProperty -Path $uninstallKey -Name 'DisplayIcon'     -Value "$installedExe,0"

@@ -27,6 +27,8 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
   );
   const [verifySha256, setVerifySha256] = useState(initialInput?.verify_sha256 ?? false);
   const [expectedSha256, setExpectedSha256] = useState(initialInput?.expected_sha256 ?? "");
+  const [mirrorsText, setMirrorsText] = useState((initialInput?.mirrors ?? []).join("\n"));
+  const [showMirrors, setShowMirrors] = useState((initialInput?.mirrors?.length ?? 0) > 0);
   const [scheduledAt, setScheduledAt] = useState(toDatetimeLocal(initialInput?.scheduled_at));
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [inspecting, setInspecting] = useState(false);
@@ -75,11 +77,16 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
     setSubmitting(true);
     setSubmitError(null);
     try {
+      const mirrors = mirrorsText
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter((s) => /^https?:\/\/.+/i.test(s));
       await onSubmit({
         url: url.trim(),
         filename: filename.trim() || undefined,
         dest_path: destPath.trim() || undefined,
         headers,
+        mirrors,
         connections,
         verify_sha256: verifySha256,
         expected_sha256: normalizeExpectedHash(expectedSha256),
@@ -187,6 +194,25 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
             <label htmlFor="expected-sha256">SHA-256 mong đợi (tuỳ chọn)</label>
             <input id="expected-sha256" className="input hash-input" spellCheck={false} placeholder="64 ký tự hex hoặc sha256:..."
               value={expectedSha256} onChange={(e) => setExpectedSha256(e.target.value)} />
+          </div>
+          <div className="field">
+            <button
+              type="button"
+              className="btn"
+              style={{ alignSelf: "flex-start" }}
+              onClick={() => setShowMirrors((prev) => !prev)}
+            >
+              {showMirrors ? "Ẩn Mirror URLs" : "+ Thêm Mirror URLs dự phòng"}
+            </button>
+            {showMirrors && (
+              <textarea
+                className="input hash-input"
+                rows={3}
+                placeholder="Mỗi dòng một URL mirror của cùng file..."
+                value={mirrorsText}
+                onChange={(e) => setMirrorsText(e.target.value)}
+              />
+            )}
           </div>
           {submitError && <div className="probe-box video-error" role="alert">{submitError}</div>}
           <label className="checkbox-row">

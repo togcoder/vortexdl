@@ -601,3 +601,113 @@ async fn network_wakeup_resumes_waiting_download_immediately() {
         other => panic!("expected Completed, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn multi_connection_uses_distinct_tcp_sockets() {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    let (payload, expected_sha) = make_payload(256 * 1024);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let distinct_ports = Arc::new(Mutex::new(HashSet::<u16>::new()));
+    let ports_srv = distinct_ports.clone();
+    let data = Arc::new(payload);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, peer)) = listener.accept().await else {
+                break;
+            };
+            let ports = ports_srv.clone();
+            let data = data.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let mut total_read = 0;
+                loop {
+                    let Ok(n) = sock.read(&mut buf[total_read..]).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    total_read += n;
+                    if buf[..total_read].windows(4).any(|w| w == b"\r\n\r\n")
+                        || total_read == buf.len()
+                    {
+                        break;
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&buf[..total_read]);
+                let mut lines = req_str.lines();
+                let first = lines.next().unwrap_or("");
+                let method = first.split_whitespace().next().unwrap_or("GET");
+
+                let total = data.len() as u64;
+                if method == "HEAD" {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nETag: \"multi-tcp\"\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    return;
+                }
+
+                ports.lock().unwrap().insert(peer.port());
+
+                let mut range = (0u64, total.saturating_sub(1));
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("range") {
+                            if let Some((a, b)) = v.trim().trim_start_matches("bytes=").split_once('-') {
+                                if let (Ok(s), Ok(e)) = (a.parse::<u64>(), b.parse::<u64>()) {
+                                    range = (s, e.min(total.saturating_sub(1)));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let slice_len = (range.1 - range.0 + 1) as usize;
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {slice_len}\r\nAccept-Ranges: bytes\r\nETag: \"multi-tcp\"\r\nContent-Range: bytes {}-{}/{total}\r\nConnection: close\r\n\r\n",
+                    range.0, range.1
+                );
+                if sock.write_all(hdr.as_bytes()).await.is_err() {
+                    return;
+                }
+                let slice = &data[range.0 as usize..range.0 as usize + slice_len];
+                for chunk in slice.chunks(16 * 1024) {
+                    tokio::time::sleep(Duration::from_millis(12)).await;
+                    if sock.write_all(chunk).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("multi-tcp.bin");
+    let mut req = DownloadRequest::new(format!("http://{addr}/multi.bin"), &dest);
+    req.connections = 4;
+    req.verify_sha256 = true;
+
+    let engine = test_engine();
+    let outcome = engine
+        .download(&req, Arc::new(SpeedLimiter::new(0)), CancellationToken::new(), None)
+        .await
+        .unwrap();
+
+    match outcome {
+        DownloadOutcome::Completed { total_bytes, sha256, .. } => {
+            assert_eq!(total_bytes, 256 * 1024);
+            assert_eq!(sha256.as_deref(), Some(expected_sha.as_str()));
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+    let socket_count = distinct_ports.lock().unwrap().len();
+    assert!(
+        socket_count >= 2,
+        "expected workers to open multiple TCP sockets, got {socket_count}"
+    );
+}

@@ -9,6 +9,7 @@ import type {
   ManagerEvent,
   TaskRecord,
   AddVideoDownloadInput,
+  PlaylistInfo,
   VideoInfo,
   VideoToolStatus,
   VideoToolsProgress,
@@ -28,6 +29,10 @@ export const api = {
     invoke<TaskRecord>("add_download", { input }),
   inspectVideo: (url: string, headers: Record<string, string> = {}) =>
     invoke<VideoInfo>("inspect_video", { url, headers }),
+  inspectPlaylist: (url: string, headers: Record<string, string> = {}, limit = 100) =>
+    invoke<PlaylistInfo>("inspect_playlist", { url, headers, limit }),
+  addPlaylistDownloads: (items: AddVideoDownloadInput[]) =>
+    invoke<TaskRecord[]>("add_playlist_downloads", { items }),
   addVideoDownload: (input: AddVideoDownloadInput) =>
     invoke<TaskRecord>("add_video_download", { input }),
   getVideoToolStatus: () => invoke<VideoToolStatus>("get_video_tool_status"),

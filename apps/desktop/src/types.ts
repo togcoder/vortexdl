@@ -52,6 +52,23 @@ export interface VideoSourceMeta {
   format_id: string;
   webpage_url: string;
   output_template?: string | null;
+  subtitles?: boolean;
+  audio_only_mp3?: boolean;
+}
+
+export interface PlaylistEntry {
+  id: string;
+  title: string;
+  url: string;
+  duration_secs: number | null;
+  thumbnail: string | null;
+}
+
+export interface PlaylistInfo {
+  title: string;
+  webpage_url: string;
+  extractor: string | null;
+  entries: PlaylistEntry[];
 }
 
 export interface VideoFormat {
@@ -99,6 +116,8 @@ export interface AddVideoDownloadInput {
   dest_path?: string;
   verify_sha256?: boolean;
   expected_sha256?: string;
+  subtitles?: boolean;
+  audio_only_mp3?: boolean;
 }
 
 export interface TaskRecord {
@@ -155,6 +174,7 @@ export interface AppSettings {
   clipboard_monitor: boolean;
   auto_extract: boolean;
   notify_on_complete: boolean;
+  proxy_url: string;
 }
 
 export interface AddDownloadInput {

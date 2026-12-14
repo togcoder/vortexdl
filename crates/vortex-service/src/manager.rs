@@ -10,7 +10,10 @@ use crate::utilities::{
     clipboard_url_is_new, extract_first_http_url, is_schedule_due, normalize_expected_sha256,
     parse_site_links, powershell_quote, sha256_mismatch,
 };
-use crate::video::{self, VideoInfo, VideoOutcome, VideoToolStatus, VideoToolsProgress};
+use crate::video::{
+    self, PlaylistInfo, VideoInfo, VideoOutcome, VideoRunOptions, VideoToolStatus,
+    VideoToolsProgress,
+};
 use chrono::{DateTime, Utc};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use std::collections::HashMap;
@@ -354,7 +357,7 @@ impl DownloadManager {
                 "URL trang phải bắt đầu bằng http:// hoặc https://.".into(),
             ));
         }
-        let cfg = &self.engine_cfg;
+        let cfg = self.effective_client_config();
         let mut builder = reqwest::Client::builder()
             .user_agent(&cfg.user_agent)
             .connect_timeout(cfg.connect_timeout)
@@ -467,13 +470,29 @@ impl DownloadManager {
         }
     }
 
+    fn effective_client_config(&self) -> HttpClientConfig {
+        let mut cfg = self.engine_cfg.clone();
+        if cfg.proxy.is_none() {
+            let proxy = self.get_settings().proxy_url;
+            let trimmed = proxy.trim();
+            if !trimmed.is_empty() {
+                cfg.proxy = Some(trimmed.to_string());
+            }
+        }
+        cfg
+    }
+
+    fn effective_proxy_url(&self) -> Option<String> {
+        self.effective_client_config().proxy
+    }
+
     /// Probes a URL and returns metadata plus a collision-free suggested destination path.
     pub async fn inspect_url(
         &self,
         url: &str,
         headers: &HashMap<String, String>,
     ) -> Result<InspectResult, ServiceError> {
-        let engine = HttpEngine::new(self.engine_cfg.clone(), self.policy.clone())?;
+        let engine = HttpEngine::new(self.effective_client_config(), self.policy.clone())?;
         let hdrs = to_header_map(headers)?;
         let cancel = CancellationToken::new();
         let remote = engine.probe(url, &hdrs, &cancel, None).await?;
@@ -656,7 +675,30 @@ impl DownloadManager {
         headers: &HashMap<String, String>,
     ) -> Result<VideoInfo, ServiceError> {
         let tools = video::resolve_video_tools(&self.get_settings(), &self.tools_dir);
-        Ok(video::inspect_video(&tools, url.trim(), headers).await?)
+        let proxy = self.effective_proxy_url();
+        Ok(video::inspect_video(&tools, url.trim(), headers, proxy.as_deref()).await?)
+    }
+
+    pub async fn inspect_playlist_url(
+        &self,
+        url: &str,
+        headers: &HashMap<String, String>,
+        limit: usize,
+    ) -> Result<PlaylistInfo, ServiceError> {
+        let tools = video::resolve_video_tools(&self.get_settings(), &self.tools_dir);
+        let proxy = self.effective_proxy_url();
+        Ok(video::inspect_playlist(&tools, url.trim(), headers, proxy.as_deref(), limit).await?)
+    }
+
+    pub async fn add_playlist_downloads(
+        self: &Arc<Self>,
+        items: Vec<AddVideoDownloadInput>,
+    ) -> Result<Vec<TaskRecord>, ServiceError> {
+        let mut created = Vec::with_capacity(items.len());
+        for item in items {
+            created.push(self.add_video_download(item).await?);
+        }
+        Ok(created)
     }
 
     pub async fn add_video_download(
@@ -685,17 +727,27 @@ impl DownloadManager {
             format_id: format_id.clone(),
             webpage_url: url.into(),
             output_template: None,
+            subtitles: input.subtitles,
+            audio_only_mp3: input.audio_only_mp3,
         });
         meta.format_id = format_id;
+        meta.subtitles = meta.subtitles || input.subtitles;
+        meta.audio_only_mp3 = meta.audio_only_mp3 || input.audio_only_mp3;
         let id = uuid::Uuid::new_v4().to_string();
         let title: String = sanitize_filename(&meta.title).chars().take(120).collect();
-        let filename = format!("{title} [{}].mp4", &id[..8]);
+        let ext = if meta.audio_only_mp3 { "mp3" } else { "mp4" };
+        let cat = if meta.audio_only_mp3 {
+            Category::Audio
+        } else {
+            Category::Video
+        };
+        let filename = format!("{title} [{}].{ext}", &id[..8]);
         let destination = input
             .dest_path
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| self.build_unique_dest(&filename, Category::Video));
+            .unwrap_or_else(|| self.build_unique_dest(&filename, cat));
         let stem = destination
             .file_stem()
             .and_then(|s| s.to_str())
@@ -716,7 +768,7 @@ impl DownloadManager {
                 .to_string_lossy()
                 .into_owned(),
             dest_path: destination.to_string_lossy().into_owned(),
-            category: Category::Video,
+            category: cat,
             protocol: vortex_core::ProtocolKind::MediaPage,
             state: if input.auto_start {
                 DownloadState::Queued
@@ -862,13 +914,16 @@ impl DownloadManager {
             notify: self.slot_notify.clone(),
         };
 
-        let Some(task) = self.get_task(&task_id) else {
-            self.cleanup_removed_video(&task_id);
-            self.active_cancels
-                .lock()
-                .expect("cancels lock")
-                .remove(&task_id);
-            return;
+        let mut task = match self.get_task(&task_id) {
+            Some(t) => t,
+            None => {
+                self.cleanup_removed_video(&task_id);
+                self.active_cancels
+                    .lock()
+                    .expect("cancels lock")
+                    .remove(&task_id);
+                return;
+            }
         };
 
         if task.kind == TaskKind::Video {
@@ -876,7 +931,7 @@ impl DownloadManager {
             return;
         }
 
-        let Ok(engine) = HttpEngine::new(self.engine_cfg.clone(), self.policy.clone()) else {
+        let Ok(engine) = HttpEngine::new(self.effective_client_config(), self.policy.clone()) else {
             self.active_cancels
                 .lock()
                 .expect("cancels lock")
@@ -891,35 +946,6 @@ impl DownloadManager {
         };
 
         let hdrs = to_header_map(&task.headers).unwrap_or_default();
-        // Best-effort quick metadata enrichment before starting download if size unknown.
-        if task.total_bytes == 0 {
-            if let Ok(remote) = engine.probe(&task.url, &hdrs, &cancel, None).await {
-                let detected_cat = CategoryRules::classify(
-                    remote.filename.as_deref().or(Some(&task.filename)),
-                    &remote.final_url,
-                    remote.content_type.as_deref(),
-                );
-                let detected_proto =
-                    detect_protocol(&remote.final_url, remote.content_type.as_deref());
-                self.mutate_task(&task_id, true, |t| {
-                    t.final_url = remote.final_url;
-                    t.total_bytes = remote.identity.size;
-                    t.resumable = remote.resumable;
-                    t.etag = remote.identity.etag;
-                    t.last_modified = remote.identity.last_modified;
-                    t.category = detected_cat;
-                    t.protocol = detected_proto;
-                });
-            }
-        }
-
-        let mut req = DownloadRequest::new(&task.url, PathBuf::from(&task.dest_path));
-        req.connections = task.connections;
-        req.headers = hdrs;
-        req.mirrors = task.mirrors.clone();
-        req.verify_sha256 = task.verify_sha256;
-        req.network_wakeup = Some(self.network_wakeup.clone());
-
         let (tx, mut rx) = broadcast::channel(256);
         let mgr_obs = self.clone();
         let obs_id = task_id.clone();
@@ -959,6 +985,69 @@ impl DownloadManager {
                 }
             }
         });
+
+        // Best-effort quick metadata enrichment before starting download if size unknown.
+        if task.total_bytes == 0 {
+            if let Ok(remote) = engine
+                .probe_with_wakeup(
+                    &task.url,
+                    &hdrs,
+                    &cancel,
+                    Some(&self.network_wakeup),
+                    Some(&tx),
+                )
+                .await
+            {
+                let detected_cat = CategoryRules::classify(
+                    remote.filename.as_deref().or(Some(&task.filename)),
+                    &remote.final_url,
+                    remote.content_type.as_deref(),
+                );
+                let detected_proto =
+                    detect_protocol(&remote.final_url, remote.content_type.as_deref());
+                let has_part =
+                    vortex_core::storage::part_path(Path::new(&task.dest_path)).exists();
+                let fallback_name = sanitize_filename(fallback_filename_from_url(&task.url));
+                let renamed_dest = if task.downloaded_bytes == 0
+                    && !has_part
+                    && task.filename == fallback_name
+                {
+                    remote
+                        .filename
+                        .as_deref()
+                        .map(sanitize_filename)
+                        .filter(|n| !n.is_empty() && n != &task.filename)
+                        .map(|n| self.build_unique_dest(&n, detected_cat))
+                } else {
+                    None
+                };
+
+                if let Some(updated) = self.mutate_task(&task_id, true, |t| {
+                    t.final_url = remote.final_url;
+                    t.total_bytes = remote.identity.size;
+                    t.resumable = remote.resumable;
+                    t.etag = remote.identity.etag;
+                    t.last_modified = remote.identity.last_modified;
+                    t.category = detected_cat;
+                    t.protocol = detected_proto;
+                    if let Some(ref dest) = renamed_dest {
+                        t.dest_path = dest.to_string_lossy().into_owned();
+                        if let Some(name) = dest.file_name().and_then(|s| s.to_str()) {
+                            t.filename = name.to_string();
+                        }
+                    }
+                }) {
+                    task = updated;
+                }
+            }
+        }
+
+        let mut req = DownloadRequest::new(&task.url, PathBuf::from(&task.dest_path));
+        req.connections = task.connections;
+        req.headers = hdrs;
+        req.mirrors = task.mirrors.clone();
+        req.verify_sha256 = task.verify_sha256;
+        req.network_wakeup = Some(self.network_wakeup.clone());
 
         let result = engine
             .download(&req, self.global_limiter.clone(), cancel, Some(tx))
@@ -1033,6 +1122,9 @@ impl DownloadManager {
         cancel: CancellationToken,
     ) {
         let tools = video::resolve_video_tools(&self.get_settings(), &self.tools_dir);
+        let proxy_opt = self.effective_proxy_url();
+        let meta_subtitles = task.source_meta.as_ref().is_some_and(|m| m.subtitles);
+        let meta_mp3 = task.source_meta.as_ref().is_some_and(|m| m.audio_only_mp3);
         // Tasks enqueued from the browser extension only carry a placeholder title so the
         // bridge can answer immediately. Enrich them here (once, before any bytes are
         // written) so the file keeps a human-readable name and the UI shows real metadata.
@@ -1042,11 +1134,19 @@ impl DownloadManager {
             .map(|m| m.title.trim().is_empty() || m.title == "Video")
             .unwrap_or(true);
         if needs_meta && tools.ytdlp.is_some() && task.downloaded_bytes == 0 {
-            if let Ok(info) = video::inspect_video(&tools, &task.url, &task.headers).await {
+            if let Ok(info) =
+                video::inspect_video(&tools, &task.url, &task.headers, proxy_opt.as_deref()).await
+            {
                 let id8: String = task.id.chars().take(8).collect();
                 let title: String = sanitize_filename(&info.title).chars().take(120).collect();
-                let filename = format!("{title} [{id8}].mp4");
-                let destination = self.build_unique_dest(&filename, Category::Video);
+                let ext = if meta_mp3 { "mp3" } else { "mp4" };
+                let cat = if meta_mp3 {
+                    Category::Audio
+                } else {
+                    Category::Video
+                };
+                let filename = format!("{title} [{id8}].{ext}");
+                let destination = self.build_unique_dest(&filename, cat);
                 let stem = destination
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -1068,6 +1168,8 @@ impl DownloadManager {
                             .unwrap_or_else(|| video::BEST_VIDEO_FORMAT.into()),
                         webpage_url: info.webpage_url.clone(),
                         output_template: Some(template.clone()),
+                        subtitles: meta_subtitles,
+                        audio_only_mp3: meta_mp3,
                     });
                     t.dest_path = destination.to_string_lossy().into_owned();
                     t.filename = destination
@@ -1080,13 +1182,6 @@ impl DownloadManager {
         }
         let enriched = self.get_task(&task_id).unwrap_or(task);
         let task = enriched;
-        self.mutate_task(&task_id, true, |t| {
-            t.state = DownloadState::Downloading;
-            t.active_connections = 1;
-            t.target_connections = 1;
-            t.resumable = true;
-            t.segments.clear();
-        });
         let meta = task.source_meta.as_ref();
         let format = meta
             .map(|m| m.format_id.as_str())
@@ -1095,47 +1190,110 @@ impl DownloadManager {
             .and_then(|m| m.output_template.as_deref())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(&task.dest_path).with_extension("%(ext)s"));
-        let mut args = Vec::new();
-        let limit = self.get_settings().global_speed_limit_kbps;
-        if limit > 0 {
-            args.extend(["--limit-rate".into(), format!("{}K", limit)]);
-        }
-        let outcome = video::run_video_download(
-            &tools,
-            &task.url,
-            &task.headers,
-            format,
-            &template,
-            &args,
-            cancel,
-            |progress| {
-                let snapshot = vortex_core::ProgressSnapshot {
-                    downloaded_bytes: progress.downloaded,
-                    total_bytes: progress.total,
-                    speed_bps: progress.speed,
-                    active_connections: 1,
-                    target_connections: 1,
-                    resumable: true,
-                    segments: Vec::new(),
-                };
-                self.mutate_task(&task_id, false, |t| {
-                    t.downloaded_bytes = snapshot.downloaded_bytes;
-                    t.total_bytes = snapshot.total_bytes;
-                    t.speed_bps = snapshot.speed_bps;
-                });
-                self.emit_event(ManagerEvent::TaskProgress {
-                    id: task_id.clone(),
-                    snapshot,
-                });
-            },
-        )
-        .await;
+        let run_opts = VideoRunOptions {
+            proxy_url: proxy_opt.as_deref(),
+            subtitles: meta.is_some_and(|m| m.subtitles),
+            audio_only_mp3: meta.is_some_and(|m| m.audio_only_mp3),
+        };
 
-        let outcome = match outcome {
-            Ok(outcome) => outcome,
-            Err(error) => VideoOutcome::Failed {
-                message: error.to_string(),
-            },
+        let mut net_attempts: u32 = 0;
+        let mut outage_start: Option<std::time::Instant> = None;
+        let last_downloaded = std::sync::atomic::AtomicU64::new(task.downloaded_bytes);
+
+        let outcome = loop {
+            self.mutate_task_live(&task_id, |t| {
+                t.state = DownloadState::Downloading;
+                t.active_connections = 1;
+                t.target_connections = 1;
+                t.resumable = true;
+                t.segments.clear();
+            });
+            let mut args = Vec::new();
+            let limit = self.get_settings().global_speed_limit_kbps;
+            if limit > 0 {
+                args.extend(["--limit-rate".into(), format!("{}K", limit)]);
+            }
+            let prev_seen = last_downloaded.load(Ordering::Relaxed);
+            let run_result = video::run_video_download(
+                &tools,
+                &task.url,
+                &task.headers,
+                format,
+                &template,
+                &args,
+                &run_opts,
+                cancel.clone(),
+                |progress| {
+                    if progress.downloaded > last_downloaded.load(Ordering::Relaxed) {
+                        last_downloaded.store(progress.downloaded, Ordering::Relaxed);
+                    }
+                    let snapshot = vortex_core::ProgressSnapshot {
+                        downloaded_bytes: progress.downloaded,
+                        total_bytes: progress.total,
+                        speed_bps: progress.speed,
+                        active_connections: 1,
+                        target_connections: 1,
+                        resumable: true,
+                        segments: Vec::new(),
+                    };
+                    self.mutate_task(&task_id, false, |t| {
+                        t.downloaded_bytes = snapshot.downloaded_bytes;
+                        t.total_bytes = snapshot.total_bytes;
+                        t.speed_bps = snapshot.speed_bps;
+                    });
+                    self.emit_event(ManagerEvent::TaskProgress {
+                        id: task_id.clone(),
+                        snapshot,
+                    });
+                },
+            )
+            .await;
+
+            match run_result {
+                Ok(VideoOutcome::Failed { message })
+                    if !cancel.is_cancelled()
+                        && video::is_transient_video_network_error(&message) =>
+                {
+                    if last_downloaded.load(Ordering::Relaxed) > prev_seen {
+                        net_attempts = 0;
+                        outage_start = None;
+                    }
+                    let start = *outage_start.get_or_insert_with(std::time::Instant::now);
+                    if let Some(max_wait) = self.policy.max_network_wait {
+                        if start.elapsed() >= max_wait {
+                            break VideoOutcome::Failed { message };
+                        }
+                    }
+                    net_attempts = net_attempts.saturating_add(1);
+                    let backoff = self.policy.backoff_for_attempt(net_attempts);
+                    self.mutate_task_live(&task_id, |t| {
+                        t.state = DownloadState::WaitingForNetwork {
+                            reason: message.clone(),
+                            retry_in_ms: backoff.as_millis() as u64,
+                            attempt: net_attempts,
+                        };
+                        t.speed_bps = 0;
+                        t.active_connections = 0;
+                    });
+                    let cancelled = tokio::select! {
+                        _ = cancel.cancelled() => true,
+                        _ = self.network_wakeup.notified() => false,
+                        _ = tokio::time::sleep(backoff) => false,
+                    };
+                    if cancelled {
+                        break VideoOutcome::Paused {
+                            downloaded: last_downloaded.load(Ordering::Relaxed),
+                        };
+                    }
+                    continue;
+                }
+                Ok(outcome) => break outcome,
+                Err(error) => {
+                    break VideoOutcome::Failed {
+                        message: error.to_string(),
+                    };
+                }
+            }
         };
         self.active_cancels
             .lock()

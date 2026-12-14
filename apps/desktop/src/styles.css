@@ -662,3 +662,29 @@ table.dl-table tr.dl-row.selected {
 .grab-results { max-height: 190px; overflow: auto; }
 .grab-results label { overflow-wrap: anywhere; align-items: flex-start; user-select: text; }
 .format-filters { display: flex; flex-wrap: wrap; gap: 6px 12px; }
+.drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(14, 165, 233, 0.16);
+  border: 2px dashed var(--accent);
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+}
+.drop-overlay > div {
+  background: var(--bg-elevated);
+  border: 1px solid var(--accent);
+  padding: 16px 24px;
+  border-radius: 10px;
+  font-weight: 700;
+  font-size: 15px;
+}
+.playlist-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 200px;
+  overflow-y: auto;
+  margin-top: 6px;
+}

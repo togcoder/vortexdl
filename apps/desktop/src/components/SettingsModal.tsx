@@ -121,6 +121,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
+          <div className="field">
+            <label htmlFor="proxy-url">Proxy HTTP / SOCKS5 (tuỳ chọn)</label>
+            <input
+              id="proxy-url"
+              className="input"
+              placeholder="http://127.0.0.1:7890 hoặc socks5://127.0.0.1:1080 (để trống = theo hệ thống)"
+              value={form.proxy_url}
+              onChange={(e) => setForm({ ...form, proxy_url: e.target.value })}
+            />
+          </div>
+
           <section className="video-tools-section" aria-label="Tiện ích nâng cao">
             <strong>Tiện ích nâng cao</strong>
             <label className="checkbox-row"><input type="checkbox" checked={form.clipboard_monitor}
@@ -146,9 +157,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             </div>
             {form.post_action !== "none" && <div className="probe-box video-warning">
-              Lưu công việc trước khi để máy tải. Hành động chỉ đếm ngược một lần trong phiên sau khi có file hoàn tất;
-              link cần gia hạn sẽ chặn hành động. Bạn có thể huỷ trên banner. Chế độ mặc định chỉ mô phỏng;
-              bật VORTEXDL_ALLOW_POWER_ACTION=1 khi mở ứng dụng để cho phép thực hiện thật.
+              Lưu công việc trước khi để máy tải. Hành động sẽ đếm ngược một lần trong phiên sau khi hàng đợi hoàn tất
+              và thực hiện thật khi hết đếm ngược (link cần gia hạn sẽ chặn hành động; bạn luôn có thể bấm Huỷ trên banner).
             </div>}
           </section>
           <section className="video-tools-section" aria-label="Công cụ video">

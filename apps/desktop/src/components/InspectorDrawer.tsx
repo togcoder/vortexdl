@@ -1,5 +1,5 @@
-import React from "react";
-import { FolderOpen, RefreshCw } from "lucide-react";
+import React, { useState } from "react";
+import { Check, Copy, FolderOpen, RefreshCw } from "lucide-react";
 import { HashBadge } from "./HashBadge";
 import type { TaskRecord } from "../types";
 import { formatBytes } from "../utils/format";
@@ -17,6 +17,8 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   onShowInFolder,
   onOpenExtracted,
 }) => {
+  const [copied, setCopied] = useState(false);
+
   if (!task) {
     return (
       <section className="inspector" style={{ justifyContent: "center", alignItems: "center" }}>
@@ -52,6 +54,20 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
           {task.extracted_path && <button className="btn" onClick={() => onOpenExtracted(task.extracted_path!)}>
             <FolderOpen size={13} /> Mở thư mục đã giải nén
           </button>}
+          <button
+            className="btn"
+            onClick={async () => {
+              try {
+                await navigator.clipboard.writeText(task.url);
+                setCopied(true);
+                setTimeout(() => setCopied(false), 1500);
+              } catch {
+                // Ignore clipboard denial.
+              }
+            }}
+          >
+            {copied ? <Check size={13} /> : <Copy size={13} />} {copied ? "Đã copy" : "Copy URL"}
+          </button>
           <button className="btn" onClick={() => onShowInFolder(task.dest_path)}>
             <FolderOpen size={13} /> Thư mục lưu
           </button>

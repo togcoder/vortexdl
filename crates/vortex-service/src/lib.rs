@@ -7,10 +7,12 @@ pub mod network;
 mod post_action;
 pub mod utilities;
 pub mod video;
-pub use video::{VideoFormat, VideoInfo, VideoToolStatus, VideoToolsProgress};
+pub use video::{
+    PlaylistEntry, PlaylistInfo, VideoFormat, VideoInfo, VideoToolStatus, VideoToolsProgress,
+};
 
 pub use batch::expand_batch_urls;
-pub use bridge::{start_bridge, BridgeHandle};
+pub use bridge::{is_allowed_bridge_origin, start_bridge, BridgeHandle};
 pub use db::{DbError, TaskStore};
 pub use manager::{DownloadManager, ServiceError};
 pub use models::{

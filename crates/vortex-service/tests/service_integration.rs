@@ -319,3 +319,173 @@ async fn local_bridge_downloads_and_refreshes_expired_403_url_end_to_end() {
     shutdown.cancel();
     let _ = bridge.join_handle.await;
 }
+
+#[tokio::test]
+async fn bridge_blocks_untrusted_web_origin_and_allows_extension_origin() {
+    let manager = DownloadManager::open_in_memory(
+        HttpClientConfig {
+            no_proxy: true,
+            ..Default::default()
+        },
+        ResiliencePolicy::fast_for_tests(),
+    )
+    .unwrap();
+    let shutdown = CancellationToken::new();
+    let bridge = start_bridge(manager, 0, shutdown.clone()).await.unwrap();
+    let base = format!("http://{}", bridge.local_addr);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let evil = client
+        .get(format!("{base}/api/v1/health"))
+        .header("Origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let spoofed_local = client
+        .get(format!("{base}/api/v1/health"))
+        .header("Origin", "http://localhost.evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoofed_local.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let ext = client
+        .get(format!("{base}/api/v1/health"))
+        .header("Origin", "chrome-extension://abcdefghijklmnop")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ext.status(), reqwest::StatusCode::OK);
+
+    let no_origin = client
+        .get(format!("{base}/api/v1/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_origin.status(), reqwest::StatusCode::OK);
+
+    shutdown.cancel();
+    let _ = bridge.join_handle.await;
+}
+
+#[tokio::test]
+async fn http_download_renames_fallback_filename_from_rfc5987_content_disposition() {
+    let (payload, expected_sha) = make_payload(128 * 1024);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let data = Arc::new(payload);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let data = data.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let mut nread = 0;
+                loop {
+                    let Ok(n) = sock.read(&mut buf[nread..]).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    nread += n;
+                    if buf[..nread].windows(4).any(|w| w == b"\r\n\r\n") || nread == buf.len() {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf[..nread]);
+                let first = req.lines().next().unwrap_or("");
+                let method = first.split_whitespace().next().unwrap_or("GET");
+                let total = data.len() as u64;
+                let cd = "Content-Disposition: attachment; filename*=UTF-8''B%C3%A1o%20c%C3%A1o.bin\r\n";
+
+                if method == "HEAD" {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nETag: \"cd-test\"\r\n{cd}Connection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    return;
+                }
+
+                let mut range = (0u64, total - 1);
+                for line in req.lines() {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("range") {
+                            if let Some((a, b)) = v.trim().trim_start_matches("bytes=").split_once('-') {
+                                if let (Ok(s), Ok(e)) = (a.parse::<u64>(), b.parse::<u64>()) {
+                                    range = (s, e.min(total - 1));
+                                }
+                            }
+                        }
+                    }
+                }
+                let len = (range.1 - range.0 + 1) as usize;
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nETag: \"cd-test\"\r\n{cd}Content-Range: bytes {}-{}/{total}\r\nConnection: close\r\n\r\n",
+                    range.0, range.1
+                );
+                if sock.write_all(hdr.as_bytes()).await.is_ok() {
+                    let _ = sock
+                        .write_all(&data[range.0 as usize..range.0 as usize + len])
+                        .await;
+                }
+            });
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("rename.db");
+    let manager = DownloadManager::open(
+        &db_path,
+        HttpClientConfig {
+            no_proxy: true,
+            ..Default::default()
+        },
+        ResiliencePolicy::fast_for_tests(),
+    )
+    .unwrap();
+    let mut settings = manager.get_settings();
+    settings.download_dir = dir.path().join("downloads").to_string_lossy().into_owned();
+    settings.categorize_subfolders = false;
+    manager.update_settings(settings).unwrap();
+
+    let mut rx = manager.subscribe();
+    let task = manager
+        .add_download(AddDownloadInput {
+            url: format!("http://{addr}/download?id=99"),
+            filename: None,
+            dest_path: None,
+            headers: HashMap::new(),
+            mirrors: Vec::new(),
+            connections: Some(2),
+            verify_sha256: true,
+            expected_sha256: None,
+            scheduled_at: None,
+            auto_start: true,
+            create_paused: false,
+        })
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let done = loop {
+        let ev = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("timed out waiting for renamed task")
+            .unwrap();
+        if let ManagerEvent::TaskUpdated { task: updated } = ev {
+            if updated.id == task.id && matches!(updated.state, DownloadState::Completed) {
+                break updated;
+            }
+        }
+    };
+
+    assert_eq!(done.filename, "Báo cáo.bin");
+    assert_eq!(done.sha256.as_deref(), Some(expected_sha.as_str()));
+    assert!(std::path::Path::new(&done.dest_path).exists());
+}

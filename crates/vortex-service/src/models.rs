@@ -22,6 +22,10 @@ pub struct VideoSourceMeta {
     /// Stable template shared by retries, resume and partial-file cleanup.
     #[serde(default)]
     pub output_template: Option<String>,
+    #[serde(default)]
+    pub subtitles: bool,
+    #[serde(default)]
+    pub audio_only_mp3: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +42,10 @@ pub struct AddVideoDownloadInput {
     pub verify_sha256: bool,
     #[serde(default)]
     pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub subtitles: bool,
+    #[serde(default)]
+    pub audio_only_mp3: bool,
 }
 
 /// Persistent and live view of a managed download task.
@@ -137,6 +145,8 @@ pub struct AppSettings {
     pub auto_extract: bool,
     #[serde(default = "default_true")]
     pub notify_on_complete: bool,
+    #[serde(default)]
+    pub proxy_url: String,
 }
 
 pub fn default_video_format() -> String {
@@ -165,6 +175,7 @@ impl Default for AppSettings {
             clipboard_monitor: false,
             auto_extract: false,
             notify_on_complete: true,
+            proxy_url: String::new(),
         }
     }
 }

@@ -61,10 +61,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 format_id: format,
                 webpage_url: info.webpage_url,
                 output_template: None,
+                subtitles: false,
+                audio_only_mp3: false,
             }),
             dest_path: None,
             verify_sha256: true,
             expected_sha256: None,
+            subtitles: false,
+            audio_only_mp3: false,
         })
         .await?;
     println!("ADDED id={} kind={:?}", task.id, task.kind);

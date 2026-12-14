@@ -3,15 +3,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::window::{ProgressBarState, ProgressBarStatus};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 use tokio_util::sync::CancellationToken;
-use vortex_core::{HttpClientConfig, ResiliencePolicy};
+use vortex_core::{DownloadState, HttpClientConfig, ResiliencePolicy};
 use vortex_service::{
     expand_batch_urls, spawn_network_monitor, start_bridge, AddDownloadInput,
     AddVideoDownloadInput, AppSettings, BridgeStatus, CapturedMediaItem, DownloadManager,
-    InspectResult, ManagerEvent, RefreshUrlInput, TaskRecord, VideoInfo, VideoToolStatus,
+    InspectResult, ManagerEvent, PlaylistInfo, RefreshUrlInput, TaskRecord, VideoInfo,
+    VideoToolStatus,
 };
 
 struct DesktopState {
@@ -90,6 +92,32 @@ async fn inspect_video(
     state
         .manager
         .inspect_video_url(&url, &headers.unwrap_or_default())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn inspect_playlist(
+    state: State<'_, DesktopState>,
+    url: String,
+    headers: Option<HashMap<String, String>>,
+    limit: Option<usize>,
+) -> Result<PlaylistInfo, String> {
+    state
+        .manager
+        .inspect_playlist_url(&url, &headers.unwrap_or_default(), limit.unwrap_or(100))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn add_playlist_downloads(
+    state: State<'_, DesktopState>,
+    items: Vec<AddVideoDownloadInput>,
+) -> Result<Vec<TaskRecord>, String> {
+    state
+        .manager
+        .add_playlist_downloads(items)
         .await
         .map_err(|e| e.to_string())
 }
@@ -345,11 +373,100 @@ fn setup_tray(
     Ok(())
 }
 
+fn sync_taskbar_progress(
+    app: &AppHandle,
+    manager: &DownloadManager,
+    last_bar: &mut Option<(u8, u64)>,
+) {
+    let tasks = manager.list_tasks();
+    let mut active_downloading = false;
+    let mut active_waiting = false;
+    let mut active_count = 0usize;
+    let mut sum_downloaded: u64 = 0;
+    let mut sum_total: u64 = 0;
+    let mut has_needs_refresh = false;
+
+    for t in &tasks {
+        match &t.state {
+            DownloadState::Downloading | DownloadState::Probing | DownloadState::Verifying => {
+                active_downloading = true;
+                active_count += 1;
+                sum_downloaded = sum_downloaded.saturating_add(t.downloaded_bytes);
+                sum_total = sum_total.saturating_add(t.total_bytes);
+            }
+            DownloadState::WaitingForNetwork { .. } => {
+                active_waiting = true;
+                active_count += 1;
+                sum_downloaded = sum_downloaded.saturating_add(t.downloaded_bytes);
+                sum_total = sum_total.saturating_add(t.total_bytes);
+            }
+            DownloadState::NeedsRefresh { .. } => {
+                has_needs_refresh = true;
+            }
+            _ => {}
+        }
+    }
+
+    let (code, status, pct) = if active_count > 0 {
+        if active_waiting && !active_downloading {
+            let p = if sum_total > 0 {
+                (sum_downloaded.saturating_mul(100) / sum_total).min(100)
+            } else {
+                0
+            };
+            (1u8, ProgressBarStatus::Paused, p)
+        } else if sum_total > 0 {
+            let p = (sum_downloaded.saturating_mul(100) / sum_total).min(100);
+            (2u8, ProgressBarStatus::Normal, p)
+        } else {
+            (3u8, ProgressBarStatus::Indeterminate, 0)
+        }
+    } else if has_needs_refresh {
+        (4u8, ProgressBarStatus::Paused, 100)
+    } else {
+        (0u8, ProgressBarStatus::None, 0)
+    };
+
+    let next_key = (code, pct);
+    if *last_bar == Some(next_key) {
+        return;
+    }
+    *last_bar = Some(next_key);
+
+    if let Some(win) = app.get_webview_window("main") {
+        let state = match status {
+            ProgressBarStatus::None => ProgressBarState {
+                status: Some(ProgressBarStatus::None),
+                progress: None,
+            },
+            ProgressBarStatus::Indeterminate => ProgressBarState {
+                status: Some(ProgressBarStatus::Indeterminate),
+                progress: None,
+            },
+            other => ProgressBarState {
+                status: Some(other),
+                progress: Some(pct),
+            },
+        };
+        let _ = win.set_progress_bar(state);
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt::try_init();
 
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    // Skip single-instance lock when launched with isolated test/smoke environment variables.
+    if std::env::var_os("VORTEXDL_APP_DATA_DIR").is_none()
+        && std::env::var_os("VORTEXDL_TEST_MODE").is_none()
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            focus_main_window(app);
+        }));
+    }
+
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
@@ -380,6 +497,7 @@ pub fn run() {
             let shutdown_events = shutdown.clone();
             let mgr_events = manager.clone();
             let mut notified_states: HashMap<String, String> = HashMap::new();
+            let mut last_taskbar: Option<(u8, u64)> = None;
             clipboard::spawn_monitor(app.handle().clone(), manager.clone(), shutdown.clone());
             tauri::async_runtime::spawn(async move {
                 loop {
@@ -407,8 +525,14 @@ pub fn run() {
                                             tracing::warn!(%error, "could not show notification");
                                         }
                                     }
+                                    sync_taskbar_progress(&app_handle, &mgr_events, &mut last_taskbar);
                                 },
-                                ManagerEvent::TaskRemoved { id } => { notified_states.remove(id); },
+                                ManagerEvent::TaskProgress { .. } | ManagerEvent::TaskRemoved { .. } => {
+                                    if let ManagerEvent::TaskRemoved { id } = &ev {
+                                        notified_states.remove(id);
+                                    }
+                                    sync_taskbar_progress(&app_handle, &mgr_events, &mut last_taskbar);
+                                },
                                 _ => {},
                             }
                             if matches!(ev, ManagerEvent::IncomingBridgePrompt { .. }) {
@@ -455,6 +579,8 @@ pub fn run() {
             inspect_url,
             add_download,
             inspect_video,
+            inspect_playlist,
+            add_playlist_downloads,
             add_video_download,
             get_video_tool_status,
             download_video_tools,

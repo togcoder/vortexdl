@@ -97,7 +97,13 @@ powershell -ExecutionPolicy Bypass -File scripts\uninstall.ps1 -PurgeData  # xo�
 Desktop App tự khởi chạy SQLite WAL, OS Network Monitor (đánh thức tức thì khi có mạng lại),
 System Tray, và Local Bridge tại `http://127.0.0.1:17171`.
 
-Để tải video, mở **Cài đặt → Công cụ video → Tải công cụ** (yt-dlp/ffmpeg), hoặc nhập đường dẫn có sẵn. ffmpeg trên PATH được dùng lại. Sau đó bấm **Tải video**, dán link, chờ metadata và chọn định dạng; chọn **Tốt nhất** để tự ghép hình + âm thanh. Tác vụ video có badge YT-DLP, hỗ trợ pause/resume và xuất hiện chung danh sách tải. Hiện hỗ trợ một video/stream mỗi lần; playlist và nội dung DRM chưa hỗ trợ.
+Để tải video, mở **Cài đặt → Công cụ video → Tải công cụ** (yt-dlp/ffmpeg), hoặc nhập đường dẫn có sẵn. ffmpeg trên PATH được dùng lại. Sau đó bấm **Tải video** (hoặc dán/kéo thả thẳng link video vào cửa sổ app), chờ metadata và chọn định dạng; hỗ trợ **nhúng phụ đề (vi/en)**, **trích xuất MP3**, **quét Playlist** chọn lọc hàng loạt, và tự động **WaitingForNetwork / tự tải tiếp** khi rớt mạng giữa chừng. Tác vụ video có badge YT-DLP, hỗ trợ pause/resume và xuất hiện chung danh sách tải. Nội dung DRM chưa hỗ trợ.
+
+### Nâng cấp cốt lõi v0.3.0
+
+- **Đa kết nối TCP thực sự & Tên file chuẩn RFC 5987:** Mỗi worker HTTP dùng connection pool riêng để mở nhiều socket TCP độc lập kể cả qua CDN HTTP/2; giải mã chính xác `filename*=UTF-8''...` và tự cập nhật tên file khi probe xong.
+- **Bảo mật Local Bridge:** Chặn mọi `Origin` web lạ trên `127.0.0.1:17171` (trả `403 Forbidden`), chỉ cho phép extension trình duyệt, Tauri WebView và `localhost`/`127.0.0.1`.
+- **Trải nghiệm Windows gốc:** Single-instance focus cửa sổ đang chạy, thanh tiến trình Windows Taskbar, hộp thoại xác nhận xoá (chỉ xoá danh sách / xoá kèm file trên ổ đĩa), dán `Ctrl+V` hoặc kéo thả URL thông minh, Mirror URLs dự phòng, Copy URL, Proxy HTTP/SOCKS5 tuỳ chỉnh, và lưu theme Dark/Light.
 
 ### Tiện ích nâng cao
 
