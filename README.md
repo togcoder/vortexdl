@@ -13,16 +13,16 @@ VortexDL treats a lost connection as something to wait out. It keeps every finis
 
 ## What happens when things go wrong
 
-| What goes wrong | What VortexDL does | Covered by a test |
-| :--- | :--- | :--- |
-| The connection drops mid-file | Waits without giving up, then continues from the saved position | `auto_resumes_after_mid_download_network_outage` |
-| The network comes back | Resumes at once instead of sitting out the retry timer | `network_wakeup_resumes_waiting_download_immediately` |
-| The link expires (401, 403, 410) | Saves its place and asks for a fresh link, then checks it is the same file | `expired_link_403_triggers_needs_refresh_and_resumes_seamlessly` |
-| The server says "too many requests" | Halves its connections, honours `Retry-After`, recovers gradually | `rate_limit_429_scales_down_and_completes` |
-| The app closes mid-download | Restarts from the checkpoint on disk | `pause_and_cold_restart_from_checkpoint` |
-| The file arrives damaged | Compares it with the SHA-256 you expect and flags a mismatch | `expected_hash_enables_hashing_rejects_mismatch_and_preserves_both_files` |
+| What goes wrong | What VortexDL does |
+| :--- | :--- |
+| The connection drops mid-file | Waits without giving up, then continues from the saved position |
+| The network comes back | Resumes at once instead of sitting out the retry timer |
+| The link expires (401, 403, 410) | Saves its place and asks for a fresh link, then checks it is the same file |
+| The server says "too many requests" | Halves its connections, honours `Retry-After`, recovers gradually |
+| The app closes mid-download | Restarts from the checkpoint on disk |
+| The file arrives damaged | Compares it with the SHA-256 you expect and flags a mismatch |
 
-These tests run against a local server that misbehaves on purpose. The resume tests compare the finished file's SHA-256 with the original.
+Each row has a test behind it, in [`resilience_integration.rs`](crates/vortex-core/tests/resilience_integration.rs) and [`utilities_integration.rs`](crates/vortex-service/tests/utilities_integration.rs). They run against a local server that misbehaves on purpose, and the resume tests compare the finished file's SHA-256 with the original.
 
 ## The app
 
